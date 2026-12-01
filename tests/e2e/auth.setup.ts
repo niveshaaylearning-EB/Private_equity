@@ -1,0 +1,170 @@
+import { expect, test as setup } from "@playwright/test";
+import { execSync } from "node:child_process";
+import { Client } from "pg";
+import { E2E_DB, E2E_DB_ENV } from "../../playwright.config";
+import { dbConfig, pgSsl } from "../../src/lib/db-config";
+import { madeUpRead } from "./madeUpRead";
+
+// Fresh test database for every run: migrate, wipe, and add the fixtures the tests use.
+async function resetTestDb() {
+  if (!E2E_DB) throw new Error("Set E2E_DATABASE_URL to a disposable *_test database to run the E2E tests");
+  const url = new URL(E2E_DB);
+  if (!url.pathname.endsWith("_test")) throw new Error("Refusing to reset a database whose name doesn't end in _test");
+  const real = process.env.DB_HOST?.trim() ? process.env : undefined;
+  if (real && url.hostname === real.DB_HOST?.trim() && url.pathname.slice(1) === real.DB_NAME) {
+    throw new Error("E2E_DATABASE_URL points at the production database");
+  }
+
+  execSync("npx prisma migrate deploy", { env: { ...process.env, ...E2E_DB_ENV }, stdio: "ignore" });
+
+  const cfg = dbConfig(E2E_DB_ENV);
+  const db = new Client({ connectionString: cfg.url, ssl: pgSsl(cfg) });
+  await db.connect();
+  // Production (RDS) is UTF8; a WIN1252/LATIN1 test DB can't store "₹" and fails in misleading ways.
+  const enc = (await db.query("select pg_encoding_to_char(encoding) e from pg_database where datname = current_database()")).rows[0].e;
+  if (enc !== "UTF8") {
+    await db.end();
+    throw new Error(`The E2E database must be UTF8 (it is ${enc}). Create it with: CREATE DATABASE x_test ENCODING 'UTF8' TEMPLATE template0`);
+  }
+  const tables = (await db.query(`select tablename from pg_tables where schemaname = 'public' and tablename <> '_prisma_migrations'`)).rows
+    .map((r) => `"${r.tablename}"`)
+    .join(", ");
+  await db.query(`truncate ${tables} cascade`);
+  const sectors = ["Defence, Aerospace & Drones", "Agri & Food", "Consumer", "Energy Transition", "Technology & SaaS", "Other"];
+  for (const s of sectors) await db.query(`insert into "Sector"(id, name, "sortOrder") values (gen_random_uuid()::text, $1, $2)`, [s, s === "Other" ? 1000 : 0]);
+  const team = [["Keyur", 0], ["Arjun", 1], ["Arvind Sir", 2]] as const;
+  for (const [n, rank] of team) await db.query(`insert into "TeamMember"(id, name, "nameKey", "peRank", "inPe") values (gen_random_uuid()::text, $1, lower($1), $2, true)`, [n, rank]);
+  await db.query(`insert into "TeamMember"(id, name, "nameKey", "inResearch") values (gen_random_uuid()::text, 'Riya', 'riya', true)`);
+  const user = (await db.query(`insert into "User"(id, name, email, role) values ('e2e-seed', 'Seed', 'seed@e2e.invalid', 'EDITOR') returning id`)).rows[0].id;
+  const power = (await db.query(`select id from "Sector" where name = 'Energy Transition'`)).rows[0].id;
+  // Fixtures referenced by the tests: a pipeline company to search for, an investment to duplicate.
+  await db.query(
+    `insert into "Company"(id, name, "sectorId", stage, priority, status, "dateReceived", "createdById", "updatedAt")
+     values ('e2e-voltaris', 'Voltaris Grid Systems', $1, 'INTERNAL_DISCUSSION', 1, 'PIPELINE', current_date - 42, $2, now()),
+            ('e2e-mokobara', 'Mokobara', null, 'NOT_ASSIGNED', null, 'INVESTED', null, $2, now()),
+            ('e2e-kestrel', 'Kestrel Foods', null, 'INTERNAL_DISCUSSION', 2, 'PIPELINE', current_date - 10, $2, now())`,
+    [power, user],
+  );
+  await db.query(`update "Company" set "directInvested" = true where id = 'e2e-mokobara'`);
+  // A news item with a short link code (SPEC §15.10), pointing at a local page so the redirect can be followed offline.
+  await db.query(
+    `insert into "NewsItem"(id, "companyId", source, url, title, verdict, code) values ('e2e-news', 'e2e-mokobara', 'NEWS', 'http://127.0.0.1:3100/robots.txt', 'Test', 'MATERIAL', 'E2eTst1')`,
+  );
+  // Funding tab (SPEC §15.16): made-up rounds last month, one by a company in our pipeline, and a written column.
+  const last = new Date();
+  last.setUTCDate(1);
+  last.setUTCMonth(last.getUTCMonth() - 1);
+  const month = last.toISOString().slice(0, 7);
+  const deals: [string, string, number | null, string, string, string, string][] = [
+    ["Zentrix Robotics", "zentrixrobotics", 40, "Series B", "GROWTH", "Deep tech and space", "Fund Alpha"],
+    ["Kiran Foods", "kiranfoods", 12, "Series A", "EARLY", "Consumer", "Fund Beta"],
+    ["Voltaris Grid Systems", "voltarisgridsystems", 8, "Series A", "EARLY", "Energy transition", "Fund Alpha"],
+    ["Hush Labs", "hush", null, "Seed", "SEED", "Consumer", ""],
+  ];
+  for (const [i, [company, key, amt, round, stage, sector, lead]] of deals.entries()) {
+    await db.query(
+      `insert into "FundingDeal"(id, company, key, "amountUsdM", round, stage, kind, sector, lead, investors, date, sources, "updatedAt")
+       values ($1, $2, $3, $4, $5, $6, 'EQUITY', $7, $8, '{}', $9::date, $10, now())`,
+      [`e2e-fd-${i}`, company, key, amt, round, stage, sector, lead || null, `${month}-1${i}`, JSON.stringify([{ outlet: "Inc42", url: "https://example.com/" + key }])],
+    );
+  }
+  const column = {
+    headline: "Robots lead a quiet month",
+    standfirst: "Fewer rounds, but [[Zentrix Robotics]] raised the largest.",
+    body: ["[[Zentrix Robotics]] raised $40M.", "[[Kiran Foods]] raised $12M."],
+    takeaways: ["Watch robotics.", "Consumer is cheap.", "Energy is quiet."],
+    watch: ["More robots.", "Fewer seeds."],
+    sectors: [{ name: "Consumer", headline: "Food leads consumer", text: "[[Kiran Foods]] took $12M." }],
+  };
+  await db.query(`insert into "FundingNote"(period, kind, data, model, unchecked) values ($1, 'MONTH', $2, 'anthropic/claude-opus-5.5', '{}')`, [month, JSON.stringify(column)]);
+  // Thesis (SPEC §17): a made-up version, never the real seed. Voltaris and Mokobara sit in the grid theme.
+  await db.query(`insert into "ThesisVersion"(version, label, note) values (1, '1.0', 'Test thesis')`);
+  const theme = (name: string, status: string, d: Record<string, unknown> = {}) => ({
+    name, status, priority: false, crossSector: false, latestEvidence: "Jan 2026", basis: "Test basis.", exceptions: null,
+    sectors: [], fundingSectors: [], eventSectors: [], keywords: [], ...d,
+  });
+  const thesis: [string, string, unknown][] = [
+    ["THEME", "T01", theme("Grid equipment test", "CORE", { priority: true, fundingSectors: ["Energy transition"], eventSectors: ["Renewables"], keywords: ["grid"] })],
+    ["THEME", "T02", theme("Snacks test", "CAUTIONARY", { fundingSectors: ["Consumer"] })],
+    ["THEME", "T03", theme("Cross-sector test", "NO_VIEW", { crossSector: true })],
+    ["PRINCIPLE", "PR01", { text: "Test principle about proof over claims." }],
+    ["PRINCIPLE", "PR02", { text: "Test principle about margins." }],
+    ["PARAMETER", "F1", { name: "Proof", question: "Is there proof?", group: "FIT", source: "DECK", weight: 1 }],
+    ["ANCHOR", "F1:5:1", { param: "F1", score: 5, label: "Example Co", shows: "named buyers" }],
+    ["PARAMETER", "F2", { name: "Own plant", question: "Does it make the product?", group: "FIT", source: "DECK", weight: 1 }],
+    ["PARAMETER", "F3", { name: "Demand", question: "What drives demand?", group: "FIT", source: "DECK", weight: 1 }],
+    ["PARAMETER", "F4", { name: "Theme status", question: "Which theme?", group: "FIT", source: "LOOKUP", weight: 1 }],
+    ["PARAMETER", "P1", { name: "Team depth", question: "Who has joined?", group: "PROMISE", source: "DECK", weight: 1 }],
+    ["PARAMETER", "P4", { name: "Founder execution", question: "Did they do what they said?", group: "PROMISE", source: "MEETING", weight: 1 }],
+    ["FLAG", "FL01", { name: "Price ask", fact: "The ask and its multiple", why: "Context", how: "CODE" }],
+    ["FLAG", "FL02", { name: "Stage", fact: "Pre-revenue, early or growth", why: "Context", how: "CODE" }],
+    ["HIGHLIGHT", "H01", { name: "Sweet spot", firesWhen: "Qualified and small", shownAs: "Sweet spot (claimed)" }],
+  ];
+  for (const [kind, code, data] of thesis) {
+    await db.query(`insert into "ThesisRow"(id, kind, code, data, evidence, decision, "fromVersion") values (gen_random_uuid()::text, $1, $2, $3, 'Test note, Jan 2026', null, 1)`, [kind, code, JSON.stringify(data)]);
+  }
+  await db.query(`update "Company" set "themeCode" = 'T01' where id in ('e2e-voltaris', 'e2e-mokobara')`);
+  // An analyst read for Voltaris (SPEC §17.5), made up: overall 7.0, medium confidence, sweet spot supported.
+  await db.query(
+    `insert into "AnalystRead"(id, "companyId", "thesisVersion", overall, confidence, body, hash, "readAt", author, "loadedById", "loadedAt")
+     values ('e2e-read', 'e2e-voltaris', 1, 7, 'MEDIUM', $1, 'e2e-hash', current_date, 'Test reader', $2, now() at time zone 'utc')`,
+    [JSON.stringify(madeUpRead("Voltaris Grid Systems")), user],
+  );
+  await db.query(`update "Company" set "activeReadId" = 'e2e-read' where id = 'e2e-voltaris'`);
+  // Company numbers v2 (SPEC §15.17), made up: Mokobara's monthly P&L for FY27 H1 with a revenue split, a debt
+  // balance, and one open data issue on EBITDA in September.
+  const months = ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09"];
+  const figLines: [string, string, string, string, string | null, number[]][] = [
+    ["e2e-l-rev", "P&L", "Revenue from operations", "FLOW", "REV_OPS", [10, 10, 10, 12, 12, 12]],
+    ["e2e-l-goods", "P&L – Revenue from operations", "Sale of goods", "FLOW", null, [7, 7, 7, 8, 8, 8]],
+    ["e2e-l-svc", "P&L – Revenue from operations", "Sale of services", "FLOW", null, [3, 3, 3, 4, 4, 4]],
+    ["e2e-l-ebitda", "P&L", "EBITDA", "FLOW", "EBITDA", [2, 2, 2, 3, 3, 3]],
+    ["e2e-l-debt", "Debt", "Total debt", "STOCK", "DEBT", [50, 49, 48, 47, 46, 45]],
+    ["e2e-l-stores", "Operations", "Stores open", "STOCK", null, [10, 10, 11, 12, 12, 13]],
+  ];
+  for (const [i, [id, section, label, kind, std, vals]] of figLines.entries()) {
+    const count = id === "e2e-l-stores";
+    await db.query(
+      `insert into "MisLine"(id, "companyId", label, key, section, unit, "unitLabel", kind, "sortOrder", aliases, std, entity, "updatedAt") values ($1, 'e2e-mokobara', $2, lower($2), $3, $7, $8, $4, $5, '{}', $6, '', now())`,
+      [id, label, section, kind, i, std, count ? "NUM" : "INR_CR", count ? "stores" : null],
+    );
+    for (const [k, m] of months.entries()) {
+      await db.query(`insert into "MisValue"(id, "lineId", period, value, source, "updatedById", "updatedAt") values ($1, $2, $3, $4, 'MIS', $5, now())`, [`${id}-${m}`, id, m, vals[k], user]);
+    }
+  }
+  await db.query(
+    `insert into "MisIssue"(id, "companyId", "lineId", period, kind, key, detail, "updatedAt") values ('e2e-issue', 'e2e-mokobara', 'e2e-l-ebitda', '2026-09', 'SUM', 'SUM:e2e', $1, now())`,
+    [JSON.stringify({ fileName: "made-up-mis.xlsx", row: "EBITDA", flags: ["Months don't add up to the printed quarter"] })],
+  );
+  // A made-up dashboard plan (phase 3), as the model would leave it after code's checks.
+  const plan = {
+    business: "Sells made-up luggage online and through its own stores.",
+    metrics: [
+      { id: "rev", label: "Revenue", as: "VALUE", line: "e2e-l-rev", num: null, den: null, why: "Scale" },
+      { id: "margin", label: "EBITDA margin", as: "PCT", line: null, num: "e2e-l-ebitda", den: "e2e-l-rev", why: "Profitability" },
+      { id: "stores", label: "Stores open", as: "VALUE", line: "e2e-l-stores", num: null, den: null, why: "Reach" },
+    ],
+    charts: [
+      { type: "TREND", title: "Revenue trend", metric: "rev", total: null, parts: [], why: "Growth" },
+      { type: "TREND", title: "EBITDA margin trend", metric: "margin", total: null, parts: [], why: "" },
+      { type: "MIX", title: "Revenue by channel", metric: null, total: "e2e-l-rev", parts: ["e2e-l-goods", "e2e-l-svc"], why: "" },
+    ],
+  };
+  await db.query(`insert into "DashPlan"("companyId", plan, "linesKey", model, "updatedAt") values ('e2e-mokobara', $1, 'e2e', 'anthropic/claude-opus-5.5', now())`, [JSON.stringify(plan)]);
+  // Kestrel has a deck and no read, so it is on the "Waiting for a read" list. The file is never opened.
+  await db.query(
+    // Times in UTC, as Prisma writes them (the local test server's clock may not be UTC).
+    `insert into "File"(id, "companyId", "originalName", kind, mime, "sizeBytes", "storageKey", "uploadedById", "uploadedAt")
+     values ('e2e-deck', 'e2e-kestrel', 'kestrel-deck.pdf', 'DECK', 'application/pdf', 1000, 'e2e-never-stored', $1, (now() at time zone 'utc') - interval '1 day')`,
+    [user],
+  );
+  await db.end();
+}
+
+setup("reset the test database and open the dashboard", async ({ page }) => {
+  setup.setTimeout(180_000);
+  await resetTestDb();
+  await page.goto("/");
+  await expect(page.locator("table.grid, .empty").first()).toBeVisible();
+  await page.context().storageState({ path: "tests/e2e/.auth.json" });
+});

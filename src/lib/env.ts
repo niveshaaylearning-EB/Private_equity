@@ -1,0 +1,121 @@
+import "server-only";
+import { z } from "zod";
+import { dbConfig } from "@/lib/db-config";
+
+// The only place that reads process.env. Never log these values.
+const schema = z.object({
+  // Postgres (SPEC §2): DB_* parts, or one DATABASE_URL. Checked by dbConfig() below.
+  DB_HOST: z.string().optional(),
+  DB_PORT: z.string().optional(),
+  DB_USER: z.string().optional(),
+  DB_PASS: z.string().optional(),
+  DB_NAME: z.string().optional(),
+  DB_SSL: z.enum(["disable", "require", "verify-full"]).default("verify-full"),
+  DB_SSL_CA: z.string().optional(),
+  DB_SCHEMA: z.string().regex(/^[A-Za-z0-9_-]+$/).optional(),
+  DATABASE_URL: z.string().optional(),
+  OPENROUTER_API_KEY: z.string().optional().default(""),
+  OPENROUTER_MODEL: z.string().optional().default(""),
+  // Reading MIS figures (SPEC §15.11): cheaper models; PDFs need one that reads PDFs
+  OPENROUTER_MIS_MODEL: z.string().optional().default(""),
+  OPENROUTER_MIS_PDF_MODEL: z.string().optional().default(""),
+  // The model that writes the funding column and weekly note (SPEC §15.16)
+  OPENROUTER_FUNDING_MODEL: z.string().optional().default(""),
+  // The model that plans each company's numbers dashboard (SPEC §15.17 phase 3)
+  OPENROUTER_NUMBERS_MODEL: z.string().optional().default(""),
+  // S3-compatible file storage (SPEC §2). All files are encrypted before upload.
+  AWS_S3_ENDPOINT_URL: z.string().url(),
+  AWS_S3_BUCKET_NAME: z.string().min(1),
+  AWS_S3_FOLDER: z.string().min(1).regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/, "folder without leading/trailing slashes"),
+  AWS_ACCESS_KEY_ID: z.string().min(1),
+  AWS_SECRET_ACCESS_KEY: z.string().min(1),
+  AWS_REGION: z.string().min(1).default("us-east-1"),
+  STORAGE_ENCRYPTION_KEY: z
+    .string()
+    .refine((s) => Buffer.from(s, "base64").length === 32, "must be 32 random bytes, base64-encoded"),
+  STORAGE_NAMESPACE: z.string().regex(/^[a-z0-9-]+$/).default("files"),
+  MAX_UPLOAD_MB: z.coerce.number().positive().default(50),
+  SOFFICE_PATH: z.string().optional().default(""),
+  // WhatsApp intake via Evolution API (SPEC §14)
+  EVOLUTION_API_URL: z.string().optional().default(""),
+  EVOLUTION_API_KEY: z.string().optional().default(""),
+  EVOLUTION_INSTANCE: z.string().optional().default(""),
+  EVOLUTION_Receiver: z.string().optional().default(""),
+  WHATSAPP_POLL_SECONDS: z.coerce.number().int().min(15).default(60),
+  // Portfolio news agent (SPEC §15.10): LinkedIn posts via Apify; WhatsApp group for news (default: the intake group)
+  APIFY_TOKEN: z.string().optional().default(""),
+  NEWS_WHATSAPP_GROUP: z.string().optional().default(""),
+  // The WhatsApp group for new events (SPEC §15.14). Unset = no event messages
+  EVENTS_WHATSAPP_GROUP: z.string().optional().default(""),
+  // The WhatsApp group for the weekly and monthly funding notes (SPEC §15.16). Unset = no funding messages
+  FUNDING_WHATSAPP_GROUP: z.string().optional().default(""),
+  // The dashboard's public address (e.g. https://pe.example.com), for short news links in WhatsApp (APP_URL/n/<code>)
+  APP_URL: z.string().url().optional(),
+  // "funding" = a separate, read-only deployment showing only the Funding tab (SPEC §15.16): every other page, action
+  // and file route is refused and no background jobs run. Default "full" = the whole dashboard.
+  APP_MODE: z.enum(["full", "funding"]).optional().default("full"),
+  // "off" = start no background jobs (no workers, pollers or schedulers): for a local preview against the real
+  // database while the deployed app runs them. Default "on".
+  JOBS: z.enum(["on", "off"]).optional().default("on"),
+  NODE_ENV: z.string().optional().default("development"),
+});
+
+const blankToUndefined = Object.fromEntries(
+  Object.entries(process.env).map(([k, v]) => [k, v === "" ? undefined : v]),
+);
+
+export const env = schema.parse(blankToUndefined);
+
+/** Resolved Postgres connection settings (throws at startup when the database isn't configured). */
+export const dbSettings = dbConfig(env);
+
+export const maxUploadBytes = env.MAX_UPLOAD_MB * 1024 * 1024;
+
+export const whatsappConfigured = Boolean(
+  env.EVOLUTION_API_URL && env.EVOLUTION_API_KEY && env.EVOLUTION_INSTANCE && env.EVOLUTION_Receiver,
+);
+
+/** LinkedIn posts for the news agent need an Apify token. */
+export const apifyConfigured = Boolean(env.APIFY_TOKEN);
+/**
+ * The WhatsApp group for portfolio news. Only NEWS_WHATSAPP_GROUP: never the deck-intake group, which isn't for news.
+ * Unset = no news messages (news is still saved to company updates).
+ */
+export const newsWhatsappTo = env.NEWS_WHATSAPP_GROUP;
+/** The WhatsApp group for new events. Unset = no event messages: they wait until it is set. */
+export const eventsWhatsappTo = env.EVENTS_WHATSAPP_GROUP;
+/** The WhatsApp group for funding notes: the portfolio updates group unless FUNDING_WHATSAPP_GROUP names another. */
+export const fundingWhatsappTo = env.FUNDING_WHATSAPP_GROUP || env.NEWS_WHATSAPP_GROUP;
+/** True in the funding-only deployment (APP_MODE=funding). */
+export const fundingOnly = env.APP_MODE === "funding";
+/** False when JOBS=off: no background jobs in this process. */
+export const jobsOn = env.JOBS === "on";
+/** The dashboard's address without a trailing slash, or null. */
+export const appUrl = env.APP_URL ? env.APP_URL.replace(/\/+$/, "") : null;
+
+/** Short link for a news item (SPEC §15.10), or the original link when APP_URL isn't set. */
+export const newsLink = (code: string | null, url: string) => (env.APP_URL && code ? `${env.APP_URL.replace(/\/+$/, "")}/n/${code}` : url);
+
+/** AI summaries are on when an OpenRouter key is set. */
+export const aiConfigured = Boolean(env.OPENROUTER_API_KEY);
+
+/**
+ * Default model when OPENROUTER_MODEL is unset (reads PDFs natively). Pro, not Flash: in testing Flash put
+ * correct figures under the wrong years, which no automatic check can catch.
+ */
+export const aiModel = env.OPENROUTER_MODEL || "google/gemini-2.5-pro";
+
+/**
+ * Reading MIS figures (SPEC §15.11): a cheap, fast model for Excel (it only maps the layout; figures come from the
+ * cells) and images, and one that reads PDFs natively for PDFs. Both checked against real MIS files.
+ */
+export const misModel = env.OPENROUTER_MIS_MODEL || "deepseek/deepseek-v4.1-flash";
+// Flash, not Flash-Lite: in testing Lite read only the first summary table and missed the operating metrics.
+export const misPdfModel = env.OPENROUTER_MIS_PDF_MODEL || "google/gemini-3-flash-preview";
+/** The funding column and weekly note (SPEC §15.16): the strongest writer; about $0.20 a month plus $0.05 a week. */
+export const fundingModel = env.OPENROUTER_FUNDING_MODEL || "anthropic/claude-opus-5.5";
+/**
+ * The dashboard plan (SPEC §15.17 phase 3): how a company makes money and how its numbers should be shown. A strong
+ * model, once per company and when its lines change; it reads line names only, never figures.
+ */
+export const numbersModel = env.OPENROUTER_NUMBERS_MODEL || "anthropic/claude-opus-5.5";

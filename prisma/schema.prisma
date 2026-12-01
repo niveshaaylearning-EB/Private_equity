@@ -1,0 +1,1019 @@
+// Niveshaay Deal Pipeline: data model (SPEC §4).
+// Status: proposed in Prompt 0, pending approval. Migrations are created in Phase 1.
+//
+// Conventions
+// - ids are cuid strings.
+// - Calendar dates (dateReceived, exitAt) are @db.Date and mean the date in Asia/Kolkata.
+// - Timestamps are timestamptz.
+// - Enum values are UPPER_SNAKE in the DB; UI labels live in src/lib/domain/labels.ts.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+// Connection URL lives in prisma.config.ts (Prisma 7).
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+/// No Viewer role for now (decided 2026-09-28): every signed-in domain user is at least an Editor.
+enum Role {
+  ADMIN
+  EDITOR
+}
+
+/// Order matters: it is the pipeline order (SPEC §4).
+enum Stage {
+  NOT_ASSIGNED
+  CALL_PENDING
+  INTERNAL_DISCUSSION
+  SCUTTLEBUTT
+  ALLOCATION
+  DUE_DILIGENCE
+}
+
+enum CompanyStatus {
+  PIPELINE
+  REJECTED
+  INVESTED
+}
+
+enum PersonRole {
+  PE
+  RESEARCH
+  VIA
+}
+
+enum FileKind {
+  DECK
+  MODEL
+  OTHER
+  MIS
+  RESULT_NOTE
+}
+
+enum SummaryJobStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+  CANCELLED
+}
+
+enum SummaryJobStep {
+  READING
+  WRITING
+}
+
+// ─── People ──────────────────────────────────────────────────────────────────
+
+/// A signed-in person. Created or updated on each sign-in (JWT sessions, no Auth.js adapter tables).
+/// `role` is informational; the effective role comes from src/lib/auth/session.ts (no login yet: shared "Team" Editor).
+model User {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique // stored lower-case
+  role      Role     @default(EDITOR)
+  createdAt DateTime @default(now())
+
+  companiesCreated  Company[]      @relation("CompanyCreatedBy")
+  comments          Comment[]
+  filesUploaded     File[]
+  summariesCreated  Summary[]      @relation("SummaryCreatedBy")
+  summariesEdited   Summary[]      @relation("SummaryEditedBy")
+  summaryJobs       SummaryJob[]
+  rejections        Rejection[]
+  auditLogs         AuditLog[]
+  deletionLogs      DeletionLog[]
+  roundsCreated     InvestmentRound[]
+  meetingsCreated   Meeting[]
+  updatesAdded      CompanyUpdate[]
+  misEntered        MisFigure[]
+  misValuesSet      MisValue[]
+  resultFormats     ResultFormat[]
+  misReadJobs       MisReadJob[]
+  fitInputs         FitInput[]
+  readsLoaded       AnalystRead[]
+}
+
+/// Names used in PE / Research / Via chips. Not necessarily app users.
+model TeamMember {
+  id      String @id @default(cuid())
+  name    String // Title Case, as displayed
+  /// lower-case, trimmed, single-spaced copy of `name`. Enforces case-insensitive uniqueness.
+  nameKey String @unique
+  /// Non-null = shown in the PE team bar, ascending. Set automatically when the name is newly assigned as PE.
+  peRank  Int?
+  /// Which name lists this person is in (separate autofill pools). Via suggests PE + Via names.
+  inPe       Boolean @default(false)
+  inResearch Boolean @default(false)
+  inVia      Boolean @default(false)
+  /// Digits only, with country code (e.g. 9198xxxxxxxx). Used to recognise WhatsApp senders (SPEC §14).
+  whatsappNumber String? @unique
+  /// Idle deal reminders on WhatsApp (SPEC §15.7).
+  remindersOn    Boolean @default(true)
+  /// Sub-team within Research (SPEC §15.9): "SCUTTLEBUTT" or null. Assigned through Assigned Research; no own column.
+  team           String?
+  /// Head of `team`: told on WhatsApp (with the deck) when a member of the team is assigned a company. One per team.
+  teamHead       Boolean @default(false)
+
+  assignments CompanyPerson[]
+  reminders   ReminderLog[]
+
+  @@index([peRank])
+}
+
+// ─── Companies ───────────────────────────────────────────────────────────────
+
+model Company {
+  id String @id @default(cuid())
+
+  // Core
+  name      String
+  sectorId  String?
+  sector    Sector? @relation(fields: [sectorId], references: [id], onDelete: SetNull)
+  subSector String?
+  stage     Stage   @default(NOT_ASSIGNED)
+  /// 1–5, null = unset. CHECK (priority BETWEEN 1 AND 5) added in the migration SQL.
+  priority  Int?
+
+  // Status and dates
+  status         CompanyStatus @default(PIPELINE)
+  dateReceived   DateTime?     @db.Date
+  exitAt         DateTime?     @db.Date
+  exitStage      Stage?
+  directInvested Boolean       @default(false)
+
+  // Other
+  rejectReason    String?
+  oneDriveUrl     String? // only http/https, validated on write
+  activeSummaryId String?  @unique
+  activeSummary   Summary? @relation("ActiveSummary", fields: [activeSummaryId], references: [id], onDelete: SetNull)
+
+  // Edit flags: true once a person has changed the AI-filled value
+  nameEdited      Boolean @default(false)
+  sectorEdited    Boolean @default(false)
+  subSectorEdited Boolean @default(false)
+
+  // Thesis and fit rating (SPEC §17)
+  /// A current, non-cross-sector THEME code (e.g. T06), or null
+  themeCode   String?
+  /// True once a person has set or cleared the theme (same pattern as sectorEdited)
+  themeEdited Boolean    @default(false)
+  activeFitId String?    @unique
+  activeFit   FitRating? @relation("ActiveFit", fields: [activeFitId], references: [id], onDelete: SetNull)
+  /// The analyst read shown (SPEC §17.11)
+  activeReadId String?      @unique
+  activeRead   AnalystRead? @relation("ActiveRead", fields: [activeReadId], references: [id], onDelete: SetNull)
+
+  // Audit
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  createdById String
+  createdBy   User     @relation("CompanyCreatedBy", fields: [createdById], references: [id])
+
+  people      CompanyPerson[]
+  comments    Comment[]
+  files       File[]
+  summaries   Summary[]       @relation("CompanySummaries")
+  summaryJobs SummaryJob[]
+  rejections  Rejection[]
+  auditLogs   AuditLog[]
+  rounds      InvestmentRound[]
+  contacts    CompanyContact[]
+  updates     CompanyUpdate[]
+  checks      QuarterCheck[]
+  meetings    Meeting[]
+  misFigures  MisFigure[]
+  misLines    MisLine[]
+  misIssues   MisIssue[]
+  dashPlan    DashPlan?
+  resultFormat ResultFormat?
+  misReadJobs  MisReadJob[]
+  reminders   ReminderLog[]
+  newsWatch   NewsWatch?
+  newsItems   NewsItem[]
+  fitRatings  FitRating[]     @relation("CompanyFitRatings")
+  fitInputs   FitInput[]
+  fitJobs     FitJob[]
+  reads       AnalystRead[]   @relation("CompanyReads")
+
+  @@index([status])
+  @@index([status, priority, dateReceived])
+  @@index([themeCode])
+}
+
+/// PE / Research / Via assignments. Order within (company, role) is `position`.
+model CompanyPerson {
+  companyId    String
+  company      Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  teamMemberId String
+  teamMember   TeamMember @relation(fields: [teamMemberId], references: [id], onDelete: Restrict)
+  role         PersonRole
+  position     Int
+
+  @@id([companyId, role, teamMemberId])
+  @@index([teamMemberId, role])
+}
+
+model Comment {
+  id        String    @id @default(cuid())
+  companyId String
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  text      String
+  authorId  String
+  author    User      @relation(fields: [authorId], references: [id])
+  createdAt DateTime  @default(now())
+  editedAt  DateTime?
+
+  @@index([companyId, createdAt])
+}
+
+/// Stored via StorageDriver under a random `storageKey`; the original name is never used on disk.
+/// `companyId` is null only while a deck is staged in the Add company modal (see phase plan, risk R3).
+model File {
+  id           String   @id @default(cuid())
+  companyId    String?
+  company      Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  originalName String
+  kind         FileKind
+  mime         String   // sniffed, not client-supplied
+  sizeBytes    Int
+  storageKey   String   @unique
+  uploadedById String
+  uploadedBy   User     @relation(fields: [uploadedById], references: [id])
+  uploadedAt   DateTime @default(now())
+  /// MIS and result-note files: the FY quarter they are for, e.g. "FY27-Q2".
+  quarter      String?
+
+  summaries   Summary[]
+  summaryJobs SummaryJob[]
+  misFigures  MisFigure[]
+  misValues   MisValue[]
+  misReadings MisReading[]
+  misReadJobs MisReadJob[]
+
+  @@index([companyId, uploadedAt])
+  @@index([companyId, kind])
+  @@index([companyId, quarter])
+}
+
+// ─── AI summaries ────────────────────────────────────────────────────────────
+
+/// One row per successful generation. Failed or cancelled runs never create a version.
+model Summary {
+  id             String   @id @default(cuid())
+  companyId      String
+  company        Company  @relation("CompanySummaries", fields: [companyId], references: [id], onDelete: Cascade)
+  version        Int
+  sourceFileId   String?
+  sourceFile     File?    @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+  /// Kept so "Version N, from <file>" still reads correctly after the file is removed.
+  sourceFileName String?
+  json           Json? // raw validated AI output; null for a hand-written summary
+  markdown       String
+  edited         Boolean   @default(false)
+  editedById     String?
+  editedBy       User?     @relation("SummaryEditedBy", fields: [editedById], references: [id])
+  editedAt       DateTime?
+  createdById    String
+  createdBy      User      @relation("SummaryCreatedBy", fields: [createdById], references: [id])
+  createdAt      DateTime  @default(now())
+
+  activeFor Company? @relation("ActiveSummary")
+
+  @@unique([companyId, version])
+}
+
+/// Background generation job (SPEC §9.1). Survives a closed tab and a server restart.
+/// `companyId` is null while running for a deck staged in the Add company modal.
+model SummaryJob {
+  id           String           @id @default(cuid())
+  companyId    String?
+  company      Company?         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  sourceFileId String?
+  sourceFile   File?            @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+  status       SummaryJobStatus @default(QUEUED)
+  step         SummaryJobStep?
+  attempts     Int              @default(0)
+  /// User-facing error message only. Never deck text.
+  error        String?
+  /// Validated AI JSON, kept for the Add company review step (prefill) before a company exists.
+  resultJson   Json?
+  resultMarkdown String?
+  /// Set when the result was written as a Summary version.
+  summaryId    String?
+  createdById  String
+  createdBy    User             @relation(fields: [createdById], references: [id])
+  createdAt    DateTime         @default(now())
+  startedAt    DateTime?
+  heartbeatAt  DateTime?
+  finishedAt   DateTime?
+
+  @@index([status, createdAt])
+  @@index([companyId, status])
+}
+
+// ─── History ─────────────────────────────────────────────────────────────────
+
+/// Kept across restores.
+model Rejection {
+  id               String   @id @default(cuid())
+  companyId        String
+  company          Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  reason           String
+  stageAtRejection Stage
+  byId             String
+  by               User     @relation(fields: [byId], references: [id])
+  at               DateTime @default(now())
+
+  @@index([companyId, at])
+}
+
+/// Every field change, status change, file upload/remove and summary generate/edit (SPEC §13).
+/// companyId null = global change (for example PE team order, sector list).
+/// from/to hold display strings, e.g. "P2", "Keyur, Arjun", "12 Mar 2026", or null for empty.
+model AuditLog {
+  id        String   @id @default(cuid())
+  companyId String?
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  actorId   String
+  actor     User     @relation(fields: [actorId], references: [id])
+  field     String?
+  fromValue String?
+  toValue   String?
+  note      String?
+  at        DateTime @default(now())
+
+  @@index([companyId, at])
+  @@index([field, at])
+}
+
+// ─── Master data ─────────────────────────────────────────────────────────────
+
+model Sector {
+  id        String @id @default(cuid())
+  name      String @unique
+  /// "Other" is seeded with a high value so it always sorts last.
+  sortOrder Int
+
+  companies Company[]
+
+  @@index([sortOrder])
+}
+
+// ─── WhatsApp intake (SPEC §14) ──────────────────────────────────────────────
+
+enum IntakeStatus {
+  PROCESSING
+  DONE
+  SKIPPED
+  FAILED
+}
+
+/// One row per WhatsApp document message seen in the group, so each is handled once.
+model WhatsAppIntake {
+  /// WhatsApp message id
+  id           String       @id
+  sentAt       DateTime
+  senderName   String
+  senderNumber String?
+  viaName      String?
+  fileName     String
+  status       IntakeStatus @default(PROCESSING)
+  companyId    String?
+  /// User-facing reason for SKIPPED / FAILED. Never deck contents.
+  error        String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  @@index([status, createdAt])
+}
+
+/// Small key/value store (e.g. the WhatsApp poll start point).
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Events tracker (SPEC §15.14) ────────────────────────────────────────────
+
+model Event {
+  id             String    @id @default(cuid())
+  name           String
+  /// NETWORKING, BANKER, FAMILY_OFFICE, SECTOR_EXPO, OWN
+  kind           String
+  /// A label from EVENT_SECTORS (domain/events.ts), not a pipeline sector
+  sector         String?
+  organiser      String?
+  city           String?
+  venue          String?
+  /// What the event is, one or two sentences. `why` says why it matters to us
+  description    String?
+  startDate      DateTime? @db.Date
+  endDate        DateTime? @db.Date
+  /// When there is no date yet, e.g. "Last held 10–11 Mar 2026"
+  dateNote       String?
+  /// True once the dates are checked against the organiser or several sources
+  datesConfirmed Boolean   @default(false)
+  url            String?
+  /// TOP or WORTH_A_LOOK
+  tier           String    @default("WORTH_A_LOOK")
+  why            String?
+  /// NEW, INTERESTED, GOING, SKIPPED, ATTENDED
+  status         String    @default("NEW")
+  attendees      String[]
+  notes          String?
+  /// SEED, MANUAL, NEWS, LINKEDIN or LISTING
+  source         String    @default("MANUAL")
+  /// True when the PE Events group still has to hear about this event (found by the scan, or its dates were found)
+  alertPending   Boolean   @default(false)
+  /// Last message to the PE Events group
+  alertedAt      DateTime?
+  /// The PE team member who owns this event (a TeamMember name); reminded on WhatsApp 7 and 2 days before
+  assignee       String?
+  /// When the 7-day and 2-day reminders went (cleared when the assignee or start date changes)
+  remind7At      DateTime?
+  remind2At      DateTime?
+  /// When the PE Events group got the "coming up" message (10 days before; cleared when the start date changes)
+  soonAlertedAt  DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([startDate])
+}
+
+/// Every link the weekly scan has judged, so none is paid for twice.
+/// A sector the events tracker follows. Switched off, not deleted, so the funding check doesn't add it back
+model EventSector {
+  name      String   @id
+  keywords  String[]
+  query     String?
+  enabled   Boolean  @default(true)
+  /// Top priority: every major show, summit or convention. Otherwise only the flagship (TOP) event is kept
+  priority  Boolean  @default(false)
+  /// STARTER or FUNDING (added by the monthly funding check)
+  source    String   @default("STARTER")
+  why       String?
+  createdAt DateTime @default(now())
+}
+
+model EventSeen {
+  url       String   @id
+  createdAt DateTime @default(now())
+}
+
+// ─── Funding tracker (SPEC §15.16) ──────────────────────────────────────────
+
+/// One round reported in the news. Only EQUITY counts in figures and charts; DEBT and ACQUISITION are kept so the
+/// column can mention them for contrast. Hidden deals stay, so a later read can't add them back.
+model FundingDeal {
+  id         String   @id @default(cuid())
+  company    String
+  /// fundingKey(company): what merges the same round reported by several outlets
+  key        String
+  /// US$ millions, null when undisclosed
+  amountUsdM Float?
+  /// As reported: Seed, Series A, Pre-IPO, Undisclosed round
+  round      String
+  /// SEED, EARLY, GROWTH, LATE, OTHER (from the round)
+  stage      String
+  /// EQUITY, DEBT or ACQUISITION
+  kind       String
+  /// A FUNDING_SECTORS name
+  sector     String
+  what       String?
+  lead       String?
+  investors  String[]
+  /// Date first reported (IST calendar date)
+  date       DateTime @db.Date
+  /// [{ outlet, url, title }]
+  sources    Json
+  hidden     Boolean  @default(false)
+  /// True once someone on the team has changed it; later reads then only add sources
+  edited     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([date])
+  @@index([key])
+}
+
+/// Every headline already read, so none is paid for twice.
+model FundingSeen {
+  url       String   @id
+  createdAt DateTime @default(now())
+}
+
+/// The monthly column (period "2026-10") or weekly note (period "2026-W44"), written by the AI from the deal list.
+model FundingNote {
+  period    String    @id
+  /// MONTH or WEEK
+  kind      String
+  /// The JSON the model wrote (see domain/funding.ts FundingColumn / FundingWeekNote)
+  data      Json
+  model     String
+  /// Figures the check couldn't match to the deal list after one retry
+  unchecked String[]
+  /// The shareable version for the funding-only deployment: written without our pipeline, decks or portfolio
+  publicData      Json?
+  publicUnchecked String[]
+  sentAt    DateTime?
+  createdAt DateTime  @default(now())
+}
+
+/// Written before a hard delete; survives the delete.
+model DeletionLog {
+  id          String   @id @default(cuid())
+  companyName String
+  reason      String
+  byId        String
+  by          User     @relation(fields: [byId], references: [id])
+  at          DateTime @default(now())
+}
+
+// ─── Portfolio (SPEC §15) ────────────────────────────────────────────────────
+
+/// One investment by Niveshaay into a portfolio company. Amounts in INR crore.
+model InvestmentRound {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  date        DateTime @db.Date
+  /// e.g. Seed, Series A, Pre-IPO
+  round       String?
+  /// Equity, CCPS, CCD, Convertible note, Other
+  instrument  String?
+  /// Hedgehogs, Sambhav or Other (null only for rounds entered before funds existed)
+  fund        String?
+  amount      Decimal  @db.Decimal(14, 2)
+  /// Company pre-money valuation for this round, INR crore.
+  preMoney    Decimal? @db.Decimal(16, 2)
+  /// Stake bought in this round, %.
+  stakePct    Decimal? @db.Decimal(7, 4)
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+
+  @@index([companyId, date])
+}
+
+
+/// Quarterly checklist per portfolio company (replaces the "Team Allocation - Results" sheet). SPEC §15.
+/// Each tick is the date it was done (null = not done).
+model QuarterCheck {
+  id             String    @id @default(cuid())
+  companyId      String
+  company        Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// Indian FY quarter, e.g. "FY27-Q2" (Jul-Sep 2026)
+  quarter        String
+  misAt          DateTime? @db.Date
+  resultNoteAt   DateTime? @db.Date
+  remarks        String?
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([companyId, quarter])
+}
+
+/// Per-quarter settings: the MIS due date (default quarter end + 45 days).
+model QuarterSetting {
+  quarter   String   @id
+  misDue    DateTime @db.Date
+  updatedAt DateTime @updatedAt
+}
+
+/// Visits, management meetings and calls with portfolio companies, planned and done.
+model Meeting {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  date        DateTime @db.Date
+  /// Plant visit, Management meeting, Quarterly call, Other
+  type        String
+  /// PLANNED, DONE, CANCELLED
+  status      String   @default("PLANNED")
+  /// Team members attending (names)
+  attendees   String[]
+  notes       String?
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([date])
+  @@index([companyId, date])
+}
+/// Quarterly financials from a company's MIS (or entered by hand), INR crore. One row per company per quarter.
+model MisFigure {
+  id           String   @id @default(cuid())
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// e.g. "FY27-Q2"
+  quarter      String
+  revenue      Decimal? @db.Decimal(16, 2)
+  ebitda       Decimal? @db.Decimal(16, 2)
+  pat          Decimal? @db.Decimal(16, 2)
+  /// Cash and bank at quarter end
+  cash         Decimal? @db.Decimal(16, 2)
+  note         String?
+  sourceFileId String?
+  sourceFile   File?    @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+  createdById  String
+  createdBy    User     @relation(fields: [createdById], references: [id])
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([companyId, quarter])
+}
+
+/// People to contact at a portfolio company (for MIS / data requests). Several per company, one primary.
+model CompanyContact {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name        String
+  designation String?
+  email       String?
+  phone       String?
+  isPrimary   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId])
+}
+
+/// News about a portfolio company ("raised Series B", "new plant commissioned"), newest first. SPEC §15.4.
+model CompanyUpdate {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// When it happened
+  date        DateTime @db.Date
+  text        String
+  /// MANUAL, WHATSAPP, or NEWS / LINKEDIN from the news agent (SPEC §15.10)
+  source      String   @default("MANUAL")
+  /// News agent: the article or post, its category and importance (high / medium / low)
+  url         String?
+  category    String?
+  importance  String?
+  createdById String
+  createdBy   User     @relation(fields: [createdById], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([companyId, date])
+}
+/// One idle-deal reminder sent to one PE about one company (SPEC §15.7). Drives the 7-then-every-3-days rule.
+model ReminderLog {
+  id           String     @id @default(cuid())
+  companyId    String
+  company      Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  teamMemberId String
+  teamMember   TeamMember @relation(fields: [teamMemberId], references: [id], onDelete: Cascade)
+  idleDays     Int
+  sentAt       DateTime   @default(now())
+
+  @@index([companyId, teamMemberId, sentAt])
+}
+
+/// Per-day lock so reminders go out once a day even across restarts. `day` = Asia/Kolkata date.
+model ReminderRun {
+  day   String   @id
+  at    DateTime @default(now())
+  sent  Int      @default(0)
+}
+
+/// What the news agent searches for, per Invested company (SPEC §15.10).
+model NewsWatch {
+  companyId     String    @id
+  company       Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// Legal and brand names to search for; distinctive enough not to match unrelated news.
+  names         String[]
+  website       String?
+  /// LinkedIn company page, e.g. https://www.linkedin.com/company/kimbal
+  linkedinUrl   String?
+  enabled       Boolean   @default(true)
+  lastCheckedAt DateTime?
+  updatedAt     DateTime  @updatedAt
+}
+
+/// Every article or post the news agent has seen, once per company, with the AI's verdict (SPEC §15.10).
+model NewsItem {
+  id          String    @id @default(cuid())
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// NEWS or LINKEDIN
+  source      String
+  url         String
+  title       String
+  publishedAt DateTime?
+  /// MATERIAL, NOT_MATERIAL, NOT_ABOUT, REPEAT, or PENDING (not yet judged, e.g. the AI call failed)
+  verdict     String    @default("PENDING")
+  category    String?
+  importance  String?
+  summary     String?
+  /// The company update created for a material item
+  updateId    String?
+  /// Short link code for WhatsApp: APP_URL/n/<code> redirects to `url` (material items only)
+  code        String?   @unique
+  /// Sent on WhatsApp (one message per material item). digestedAt: unused since messages stopped being clubbed.
+  alertedAt   DateTime?
+  digestedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([companyId, url])
+  @@index([verdict, alertedAt, digestedAt])
+}
+
+/// A line item in a company's figures history (SPEC §15.11), e.g. "Net Revenue" in section "P&L".
+model MisLine {
+  id        String     @id @default(cuid())
+  companyId String
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  label     String
+  /// Normalised label, for matching rows from the next MIS (see domain/misHistory.ts lineKey)
+  key       String
+  /// Group the line belongs to, e.g. "P&L", "Amazon.in", "Business metrics"; "" for none
+  section   String     @default("")
+  /// INR_CR (money, stored in ₹ Cr), PCT (percent), NUM (other number, with unitLabel)
+  unit      String
+  unitLabel String?
+  /// FLOW (adds up over time), STOCK (period-end balance), RATIO (recalculated, never added)
+  kind      String
+  sortOrder Int
+  /// Other labels this line has had in MIS files, for matching
+  aliases   String[]
+  /// Standard line code (SPEC §15.17), e.g. "REV_OPS", "EBITDA", "PAT"; null for the company's own lines
+  std       String?
+  /// "" = consolidated (the main view); else a standalone or subsidiary entity, e.g. "Singapore"
+  entity    String     @default("")
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  values    MisValue[]
+  readings  MisReading[]
+  issues    MisIssue[]
+
+  @@unique([companyId, entity, section, key])
+  @@index([companyId, sortOrder])
+}
+
+/// One figure for one line and period (SPEC §15.11). Period keys: 2026-07, FY27-Q2, FY27-H1, FY27, YTD-2026-09.
+model MisValue {
+  id           String   @id @default(cuid())
+  lineId       String
+  line         MisLine  @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  period       String
+  value        Decimal  @db.Decimal(24, 6)
+  /// MIS, RESULT (read off a result image), STATEMENT (financial statements), MANUAL, IMPORT
+  source       String
+  sourceFileId String?
+  sourceFile   File?    @relation(fields: [sourceFileId], references: [id], onDelete: SetNull)
+  /// True once an analyst picked this value in a data issue: later reads don't replace it (SPEC §15.17)
+  pinned       Boolean  @default(false)
+  updatedById  String
+  updatedBy    User     @relation(fields: [updatedById], references: [id])
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([lineId, period])
+}
+
+/// Every figure every file gave for a line and period (SPEC §15.17). MisValue holds the one shown.
+model MisReading {
+  id           String   @id @default(cuid())
+  lineId       String
+  line         MisLine  @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  period       String
+  value        Decimal  @db.Decimal(24, 6)
+  /// STATEMENT, RESULT or MIS
+  source       String
+  fileId       String
+  file         File     @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  /// The row's label in that file
+  rowLabel     String
+  createdAt    DateTime @default(now())
+
+  @@unique([lineId, period, fileId])
+  @@index([fileId])
+}
+
+/// Something about a company's figures for an analyst to look at (SPEC §15.17). Never blocks the rest of a file.
+model MisIssue {
+  id          String    @id @default(cuid())
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  lineId      String?
+  line        MisLine?  @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  period      String?
+  /// CONFLICT, SUM, UNIT, MAYBE_SAME, UNPLACED
+  kind        String
+  /// Dedup key, e.g. "CONFLICT:<lineId>:FY27-Q1", so a re-read updates the issue rather than adding one
+  key         String
+  /// Files, figures and what was found (shape per kind)
+  detail      Json
+  /// OPEN, RESOLVED (fixed, by a person or a later read) or DISMISSED (with a note)
+  status      String    @default("OPEN")
+  note        String?
+  resolvedById String?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([companyId, key])
+  @@index([companyId, status])
+}
+
+/// A company's dashboard plan (SPEC §15.17 phase 3): what the business is, the metrics that matter and the charts.
+/// Written by a model from the line list (no figures), checked by code; the team can remove items or plan again.
+model DashPlan {
+  companyId   String   @id
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// DashPlan (src/lib/domain/dashPlan.ts), already checked against the lines
+  plan        Json
+  /// linesKey() of the consolidated lines it was made for; differs → the plan is out of date
+  linesKey    String
+  /// The model that wrote it, or "code" for the default plan
+  model       String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+}
+
+/// A background read of an MIS or result file into draft figures (SPEC §15.11). `result` holds the draft rows
+/// (figures only, never file text); nothing reaches MisValue until the review is saved.
+model MisReadJob {
+  id          String    @id @default(cuid())
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  fileId      String?
+  file        File?     @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  /// QUEUED, RUNNING, DONE, FAILED, CLOSED (saved, discarded or dismissed)
+  status      String    @default("QUEUED")
+  attempts    Int       @default(0)
+  /// User-facing message only
+  error       String?
+  result      Json?
+  createdById String
+  createdBy   User      @relation(fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now())
+  startedAt   DateTime?
+  heartbeatAt DateTime?
+  finishedAt  DateTime?
+
+  @@index([status, createdAt])
+  @@index([companyId, createdAt])
+}
+
+/// A company's result format (SPEC §15.12): columns relative to the quarter, tables of rows. Validated by
+/// resultFormatZ in src/lib/domain/resultFormat.ts. Locked formats can't be edited until unlocked.
+model ResultFormat {
+  id          String   @id @default(cuid())
+  companyId   String   @unique
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  spec        Json
+  locked      Boolean  @default(false)
+  updatedById String
+  updatedBy   User     @relation(fields: [updatedById], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// ─── Thesis and fit rating (SPEC §17) ───────────────────────────────────────
+
+/// One line of the thesis (SPEC §17.1). Never edited in place: a change closes this row and writes a new one.
+model ThesisRow {
+  id          String   @id @default(cuid())
+  /// PRINCIPLE, THEME, PARAMETER, ANCHOR, FLAG, HIGHLIGHT
+  kind        String
+  /// Stable across versions: PR01, T06, F1, F1:5:1, FL08, H01
+  code        String
+  /// The row's fields, validated by thesisRowZ (src/lib/domain/thesis.ts)
+  data        Json
+  /// Citation string as written in the source
+  evidence    String?
+  /// An open decision this row waits on, e.g. "D9"
+  decision    String?
+  fromVersion Int
+  /// null = current
+  toVersion   Int?
+  createdAt   DateTime @default(now())
+
+  @@index([kind, toVersion])
+  @@index([code, fromVersion])
+}
+
+model ThesisVersion {
+  version     Int      @id
+  /// As shown, e.g. "1.2"
+  label       String
+  note        String
+  /// IMPORT for now
+  source      String   @default("IMPORT")
+  createdById String?
+  createdAt   DateTime @default(now())
+}
+
+/// One rating run for a company (SPEC §17.5 to §17.8). Kept as history; Company.activeFitId is the one shown.
+model FitRating {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation("CompanyFitRatings", fields: [companyId], references: [id], onDelete: Cascade)
+  summaryId     String?
+  sourceFileName String?
+  thesisVersion Int
+  themeCode     String?
+  /// One decimal; null when too few parameters could be scored
+  fit           Decimal? @db.Decimal(3, 1)
+  promise       Decimal? @db.Decimal(3, 1)
+  fitScored     Int
+  fitTotal      Int
+  promiseScored Int
+  promiseTotal  Int
+  /// The checked deck reading (§17.6). Deck text: never logged
+  facts         Json
+  /// [{ code, score, anchor, why, agreed, blank: "NOT_IN_DECK" | "DISAGREED" | "MEETING" | null }]
+  scores        Json
+  /// [{ code, value, note }]
+  flags         Json
+  /// [{ code, state: "CLAIMED" | "CHECKED" | "ON", note }]
+  highlights    Json
+  /// True when the deck had no text layer, so quotes could not be checked
+  unchecked     Boolean  @default(false)
+  model         String
+  createdAt     DateTime @default(now())
+
+  activeFor Company? @relation("ActiveFit")
+
+  @@index([companyId, createdAt])
+}
+
+/// A team score for one read key (SPEC §17.9). Survives a new read. Version 1 rows (codes F1 to P5) are ignored.
+model FitInput {
+  id        String   @id @default(cuid())
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// POSITION, MOAT, MARKET, NUMBERS, THESIS or OVERALL (version 1: F1 to P5)
+  code      String
+  /// 0 to 10 in half points (version 1: 1 to 5)
+  score     Decimal  @db.Decimal(3, 1)
+  reason    String
+  /// TEAM (version 1: OVERRIDE or MEETING)
+  kind      String
+  byId      String
+  by        User     @relation(fields: [byId], references: [id])
+  at        DateTime @default(now())
+
+  @@unique([companyId, code])
+}
+
+/// Background rating job (SPEC §17.11), built like SummaryJob.
+model FitJob {
+  id          String    @id @default(cuid())
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// DECK, MANUAL or THESIS
+  reason      String
+  /// QUEUED, RUNNING, DONE, FAILED
+  status      String    @default("QUEUED")
+  attempts    Int       @default(0)
+  /// User-facing message only
+  error       String?
+  createdAt   DateTime  @default(now())
+  startedAt   DateTime?
+  heartbeatAt DateTime?
+  finishedAt  DateTime?
+
+  @@index([status, createdAt])
+  @@index([companyId, status])
+}
+
+/// One analyst read for a company (SPEC §17.5). Kept as history; Company.activeReadId is the one shown.
+model AnalystRead {
+  id            String   @id @default(cuid())
+  companyId     String
+  company       Company  @relation("CompanyReads", fields: [companyId], references: [id], onDelete: Cascade)
+  thesisVersion Int
+  /// 0 to 10 in half points
+  overall       Decimal  @db.Decimal(3, 1)
+  /// HIGH, MEDIUM or LOW
+  confidence    String
+  /// The whole validated read (readZ). Holds deck figures: never logged
+  body          Json
+  /// sha256 of the canonical JSON, so the same read is stored once
+  hash          String
+  readAt        DateTime @db.Date
+  author        String
+  loadedById    String
+  loadedBy      User     @relation(fields: [loadedById], references: [id])
+  loadedAt      DateTime @default(now())
+
+  activeFor Company? @relation("ActiveRead")
+
+  @@unique([companyId, hash])
+  @@index([companyId, loadedAt])
+}
