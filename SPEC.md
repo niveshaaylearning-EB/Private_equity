@@ -254,11 +254,15 @@ company, sector (one of the master list), subSector (2–5 words),
 round, advisor, location, deckDate,
 business: string[3–4] (full sentences, 20–35 words each, together explaining the whole business model: what they do,
   for whom, how they make money and deliver, current scale),
-revenueMix, financials: { unit: "₹ Cr", columns: string[≤6], rows: [{label, values[]}] (≤3 rows, Revenue first,
-  then the most useful of EBITDA %, Gross margin %, PAT), growth: "X% CAGR actual (FYa–FYb) vs Y% projected (FYc–FYd)" },
-dealAsk, founders (incl. existing investors), customers, differentiation (as claimed),
-sectorPoints: string[2–3], tailwinds: string[2–3]
+revenueMix, financials: { unit: "₹ Cr", columns: string[≤8], rows: [{label, values[]}] (≤4 rows, Revenue first,
+  then EBITDA or PAT, and the deck's margin row, Gross margin % or EBITDA %), growth: "X% CAGR actual (FYa–FYb) vs Y% projected (FYc–FYd)",
+  note: the deck's own stated reasons for a change in these figures, attributed ("The deck attributes the FY26 dip to ..."), shown under the table },
+dealAsk (incl. target close date and runway when the deck gives them), founders (incl. existing investors),
+capTable (true only when the deck shows a cap table or shareholding), customers, differentiation (as claimed),
+sectorPoints: string[2–3] (every market size the deck states for the company's segments), tailwinds: string[2–3]
 ```
+
+Financials columns (2026-12-11): oldest first, starting from the earliest actual year of the deck's main trend; at most one part-year actual column for the current year when the deck gives one ("H1 FY27", "9M FY26", "Q1 FY27"), placed after the full actual years and before the projections; then the projections. Longer tables are trimmed by `cleanFinancials()`, which keeps the earliest actual year and the part-year column and drops middle actual years and the furthest projections first. A part-year column is never used in a CAGR. Every figure, part-year ones included, is checked against the deck's text layer (`src/lib/summary/verify.ts`).
 
 ### 9.3 Prompt rules
 
@@ -266,7 +270,12 @@ sectorPoints: string[2–3], tailwinds: string[2–3]
 - INR amounts are shown in ₹ Cr (1 Cr = 10 Mn = 100 Lakh). USD amounts stay in USD.
 - Keep the deck's E or P suffix on projected years. Losses go in brackets.
 - **No** ratings, recommendations, red flags, risks or headwinds.
-- Plain, factual wording, under about 320 words in total (raised from 220 on 2026-10-13 so the business model is explained properly); other sections stay short.
+- **Report exactly what the deck says (2026-12-11): nothing added, nothing upgraded, none of the deck's key facts dropped.** The summary stays deck-only:
+  - **Status words stay as written.** "In talks", "advanced talks", "LoI", "EoI", "pilot", "MoU", "agreement signed", "preliminary approval" are copied as the deck words them, never turned into customer, commercial, live, signed or approved. `customers` names only those the deck calls customers or clients; anyone else goes in as the deck words it ("in advanced talks with X").
+  - **Nothing the deck doesn't name:** no customer type, customer, product or partner the deck does not name.
+  - **The deck's own reasons:** where the deck gives a reason for a change in a figure (a dip, a margin fall), it goes in as a fact attributed to the deck ("the deck attributes the FY26 dip to ..."). That is reporting, not a risk or red flag; no reason the deck doesn't give is ever added.
+  - **Key facts kept:** the earliest actual year and a current part-year actual of the main revenue trend, the margin row, the target close date and runway, and every market size stated for the company's segments.
+- Plain, factual wording, under about 500 words in total (raised from 220 on 2026-10-13 so the business model is explained properly, and from 320 on 2026-12-11 for the wider table and the deck's key facts: about what Claude Sonnet 5.5 writes for a full deck), with hard per-section limits in the prompt; other sections stay short.
 
 ### 9.4 Rendering
 
@@ -275,9 +284,9 @@ The server builds markdown from the JSON, omitting empty sections entirely:
 1. Snapshot (key–value grid: Round, Advisor, Location, Deck date)
 2. Business (3–4 bullets, each a full sentence, together explaining the business model)
 3. Revenue mix
-4. Financials (₹ Cr) table plus a "Growth:" line
+4. Financials (₹ Cr) table plus a "Growth:" line and, under it, the deck's own stated reasons for a change in the figures (`note`)
 5. Deal ask
-6. Founders & cap table
+6. Founders and investors ("Founders, investors and cap table" only when the deck shows a cap table; "Founders & cap table" until 2026-12-11)
 7. Customers
 8. Differentiation (claimed)
 9. Sector (bullets)
@@ -859,6 +868,7 @@ Rules for every company, applied by code after the model maps an Excel MIS (`src
   - **OpenRouter's own record, last 30 days** (current month only): with an optional management key (`OPENROUTER_MANAGEMENT_KEY`, used for nothing else), `GET /api/v1/activity` gives the whole account by model and day, including days before the log began. Without the key the panel says how to turn it on.
   - **What each feature is set to use**, from code and settings, whether or not it has run.
   - **By month:** calls and logged cost for each of the 12 months. For the current month, what OpenRouter billed beyond the log shows as "Not split by feature" (calls before logging began, or the same key used by something other than this app).
+- **A limit on script runs (2026-12-11, "cost first").** Bulk runs from laptops (re-reading every MIS, filling past funding gaps) made 57% of December's bill. A script stops before its next AI call once the run has spent `AI_RUN_CAP_USD` (US$2 unless set; `aiRunCapUsd`, `src/lib/env.ts`), with a message to raise the cap for that run. A run that needs more is a decision: say its likely cost, then set the cap. The app's own server (`process.env.NEXT_RUNTIME` set, as Next.js builds it) has no cap; its jobs are steady and small.
 - **Not in this version.** Apify per feature or per past month (Apify's cost per run isn't in the run's answer); the server's, database's and bucket's own bills; currencies other than US$.
 
 ### 15.22 Model tiers: cheaper running (the team, 2026-12-11)
@@ -874,6 +884,7 @@ Rules for every company, applied by code after the model maps an Excel MIS (`src
 - **Thinking.** Each request says how much hidden thinking it may do (OpenRouter `reasoning`): off for sorting and tagging (funding, news, events, themes), low for MIS reading; the top tier as it needs.
 - **Confidentiality is unchanged.** Every request still sends `data_collection: "deny"`, so a Chinese open model is served only by a host that keeps no prompts and trains on none; with no such host the request fails over, never to a host that keeps data.
 - **Settings.** `OPENROUTER_SUMMARY_MODEL` overrides the deck summary model (`OPENROUTER_MODEL` is no longer read: it still named the retired Gemini 2.5 Pro). `OPENROUTER_MIS_MODEL`, `OPENROUTER_MIS_PDF_MODEL`, `OPENROUTER_FUNDING_MODEL`, `OPENROUTER_NUMBERS_MODEL` and `OPENROUTER_ASK_MODEL` still override their feature. The Costs panel (§15.21) lists what each feature is set to use.
+- **MIS PDFs: the file is paid for once (2026-12-11).** A PDF is read in one map call and then in batches of rows, and each call sends the whole PDF and its text layer again. They now go first in the message, before the call's own instructions, marked for prompt caching (`shared` in `generateJson`): the map call pays for them in full and every batch after it about a tenth. On the same 4 test PDFs: US$0.35 → US$0.24, 75% of input served from the cache, saved figures reproduced 80.7% → 82.3%. What's left is mostly the model's output.
 - **Response schemas (2026-12-11).** Claude models reject an `enum` on a type list (`{ type: ["string", "null"], enum: [..., null] }`) with a 400, which failed every deck summary (Sonnet 5.5) and PDF MIS read (Haiku 5.5) after the move. A field that is one of a list or null is written as `anyOf` (`nullableEnum()`, `src/lib/ai/jsonSchema.ts`); a unit test fails on the old form anywhere in `src/`.
 - **Expected.** The daily jobs from about US$48 a month to about US$9–14; a bulk read of past files about a fifth of its December cost. Switched without a side-by-side test (the team's call); the Costs panel shows the real figures.
 
