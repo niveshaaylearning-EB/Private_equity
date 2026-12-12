@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildFlow, comparePeriod, flowGraph, flowHeadline, insights, makeResolver, splitChoiceName, splitChoices, tieText, tieTolerance, workedTolerance } from "@/lib/domain/moneyFlow";
+import { buildFlow, comparePeriod, flowGraph, flowHeadline, insights, makeResolver, companyFlows, splitChoiceName, splitChoices, standardSplits, tieText, tieTolerance, workedTolerance } from "@/lib/domain/moneyFlow";
 import { flowMapFor, normName, parseFlowMap, STANDARD_MAP, type FlowMap } from "@/lib/domain/moneyFlowMaps";
 import type { StatementLine } from "@/lib/domain/statements";
 import type { PnlSpec } from "@/lib/domain/pnlSpec";
@@ -209,6 +209,20 @@ describe("money flow", () => {
       }
     });
 
+    it("purchases: also the misspelt wording and a line called just Purchases, the same way", () => {
+      for (const label of ["Purchsae of Stock in Trade", "Purchases", "Purchase"]) {
+        const f = base([pl(label, { "FY27-Q1": 3 })], 12)();
+        expect(materials(f)[0]?.value, label).toBe(33);
+        expect(f?.tie.status, label).toBe("ok");
+      }
+      for (const label of ["Purchases of raw materials", "Purchase of property, plant and equipment"]) {
+        expect(materials(base([pl(label, { "FY27-Q1": 3 })], 15)())[0]?.value, label).toBe(30);
+      }
+      // another kind of source than materials: not netted
+      const f = base([pl("Purchases", { "FY27-Q1": 3 }, { sources: { "FY27-Q1": "MIS" } })], 15, { sources: { "FY27-Q1": "RESULT" } })();
+      expect(materials(f)[0]?.value).toBe(30);
+    });
+
     it("lines that only look like a stock change are left alone", () => {
       for (const extra of [
         pl("Increase/(decrease) in stock", { "FY27-Q1": -3 }), // the income-side sign
@@ -325,6 +339,56 @@ describe("money flow", () => {
     expect(splitChoices({ splits: [] })).toEqual([]);
     expect(splitChoiceName("Revenue by channel")).toBe("By channel");
     expect(splitChoiceName("Channel mix")).toBe("Channel mix");
+  });
+
+  describe("the standard map opens revenue the ways a company's own lines allow", () => {
+    const y = (v: number) => ({ FY26: v });
+    const st = { sources: { FY26: "STATEMENT" } };
+    const lines = (extra: StatementLine[]) => [
+      pl("Revenue from operations", y(100), { std: "REV_OPS", ...st }),
+      pl("Cost of materials consumed", y(60), { std: "COGS", ...st }),
+      pl("EBITDA", y(40), { std: "EBITDA", ...st }),
+      ...extra,
+    ];
+    const names = (ls: StatementLine[]) => standardSplits(ls).map((x) => `${x.label} [${x.kind}]: ${x.parts.map((p) => p.name).join(", ")}`);
+
+    it("finds a section of revenue parts and names it by what it is; totals and costs are never parts", () => {
+      const sec = (section: string, labels: [string, number][]) => labels.map(([l, v]) => pl(l, y(v), { section, ...st }));
+      expect(names(lines(sec("Revenue from operations", [["Works income (Gujarat)", 60], ["Works income (Kerala)", 40], ["Total", 100]])))).toEqual(["Revenue by state [mix]: Gujarat, Kerala"]);
+      expect(names(lines(sec("Revenue from operations", [["Widgets - Domestic", 70], ["Widgets - Exports", 25], ["Other operating revenue", 5]])))).toEqual(["Revenue by market [mix]: Domestic, Exports, Other operating revenue"]);
+      expect(names(lines(sec("Revenue from operations", [["SALE OF PRODUCTS - ALPHA POWER LIMITED", 50], ["SALE OF PRODUCTS - BETA GRID LIMITED", 50]])))).toEqual(["Revenue by customer [line]: Alpha Power Limited, Beta Grid Limited"]);
+      expect(names(lines(sec("Segment summary", [["Pipes", 70], ["Pumps", 30]])))).toEqual(["Revenue by segment [line]: Pipes, Pumps"]);
+      expect(names(lines(sec("Revenue from operations", [["Sale of goods", 90], ["Sale of services", 10], ["Gross margin", 40]])))).toEqual(["Revenue by stream [line]: Sale of goods, Sale of services"]);
+      // a section that isn't about revenue, and a single line, open nothing
+      expect(names(lines(sec("Key metrics", [["Orders", 70], ["Bids", 30]])))).toEqual([]);
+      expect(names(lines(sec("Revenue from operations", [["Sale of goods", 100]])))).toEqual([]);
+    });
+
+    it("finds P&L lines sharing a Revenue from start", () => {
+      expect(names(lines([pl("Revenue from: Products", y(80), st), pl("Revenue from: Services", y(20), st)]))).toEqual(["Revenue by stream [line]: Products, Services"]);
+      expect(names(lines([pl("Revenue from Operations – Trading", y(80), st), pl("Revenue from Operations – Projects", y(20), st)]))).toEqual(["Revenue by stream [line]: Trading, Projects"]);
+    });
+
+    it("two ways with the same name are told apart by where their lines are", () => {
+      const ls = lines([pl("Sale of goods", y(90), { section: "Revenue splits", ...st }), pl("Sale of services", y(10), { section: "Revenue splits", ...st }), pl("Revenue from: Goods", y(90), st), pl("Revenue from: Services", y(10), st)]);
+      expect(standardSplits(ls).map((x) => x.label)).toEqual(["Revenue by stream (Revenue splits)", "Revenue by stream (P&L)"]);
+    });
+
+    it("a company on the standard map gets the way where it adds up to revenue, and not where it doesn't; the tie is the same", () => {
+      const fits = lines([pl("Sale of goods", y(90), { section: "Revenue from operations", ...st }), pl("Sale of services", y(10), { section: "Revenue from operations", ...st })]);
+      const short = lines([pl("Sale of goods", y(80), { section: "Revenue from operations", ...st }), pl("Sale of services", y(10), { section: "Revenue from operations", ...st })]);
+      const head = (ls: StatementLine[]) => ({ revenue: ls[0]!, ebitda: ls[2]! }); // ! : lines() puts them first and third
+      const a = companyFlows(null, fits, null, head(fits), "Y", "2026-12");
+      const b = companyFlows(null, short, null, head(short), "Y", "2026-12");
+      expect(a.standard).toBe(true);
+      expect(a.flows[0]?.splits.map((x) => x.label)).toEqual(["Revenue by stream"]);
+      expect(b.flows[0]?.splits).toEqual([]);
+      expect(a.flows[0]?.tie).toEqual(b.flows[0]?.tie);
+      // a company's own map is used as it is, without ways it doesn't name
+      const own = companyFlows({ ...STANDARD_MAP, splits: [] }, fits, null, head(fits), "Y", "2026-12");
+      expect(own.standard).toBe(false);
+      expect(own.flows[0]?.splits).toEqual([]);
+    });
   });
 
   it("resolves P&L rows the team set before lines, sums included", () => {
