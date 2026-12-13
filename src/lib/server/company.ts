@@ -1,5 +1,7 @@
 import "server-only";
 import { loadBankerLinks } from "./bankers";
+import { accessFor, visibleCompanyIds } from "./access";
+import { emptyBankerLinks } from "@/lib/domain/bankers";
 import { db, type Tx } from "@/lib/db";
 import { PERSON_ROLES, type PersonRole } from "@/lib/domain/constants";
 import { dateToISO } from "@/lib/domain/dates";
@@ -38,7 +40,8 @@ export const rowInclude = {
   // never sent to the table. `overall` (schema 1) is not selected: no number from a read reaches the page.
   activeRead: { select: { stage: true, reason: true, readAt: true, loadedAt: true, thesisVersion: true, body: true } },
   // The newest deck, for staleness and the waiting list (SPEC §17.3, §17.7).
-  files: { where: { kind: "DECK" }, select: { uploadedAt: true }, orderBy: { uploadedAt: "desc" }, take: 1 },
+  // The newest deck and the newest model: a read is out of date after either (SPEC §17.7).
+  files: { where: { kind: { in: ["DECK", "MODEL"] } }, select: { uploadedAt: true, kind: true }, orderBy: { uploadedAt: "desc" } },
 } satisfies Prisma.CompanyInclude;
 
 /** What a row needs beyond the company: the current thesis version and priority themes, and today (Asia/Kolkata). */
@@ -95,7 +98,8 @@ export function toRow(c: RowSource, ctx: RowContext): CompanyRow {
   const r = c.activeRead;
   const parsed = r ? rowReadBodyZ.safeParse(r.body) : null;
   const body = parsed?.success ? parsed.data : null;
-  const lastDeck = c.files[0]?.uploadedAt ?? null;
+  const lastDeck = c.files.find((f) => f.kind === "DECK")?.uploadedAt ?? null;
+  const lastModel = c.files.find((f) => f.kind === "MODEL")?.uploadedAt ?? null;
   return {
     id: c.id,
     name: c.name,
@@ -143,7 +147,7 @@ export function toRow(c: RowSource, ctx: RowContext): CompanyRow {
           hidden: viewHidden(c.priority),
           stale: readStale(
             { readAt: dateToISO(r.readAt) ?? ctx.today, loadedAt: r.loadedAt.toISOString(), thesisVersion: r.thesisVersion },
-            { lastDeckAt: lastDeck?.toISOString() ?? null, thesisVersion: ctx.thesisVersion, today: ctx.today },
+            { lastDeckAt: lastDeck?.toISOString() ?? null, lastModelAt: lastModel?.toISOString() ?? null, thesisVersion: ctx.thesisVersion, today: ctx.today },
           ),
         }
       : null,
@@ -192,6 +196,7 @@ async function loadRowSources(ids: string[] | null, tx: Tx | typeof db): Promise
   return companies.map((c) => {
     const f = filesBy.get(c.id) ?? [];
     const lastDeck = f.find((x) => x.kind === "DECK")?._max.uploadedAt ?? null;
+    const lastModel = f.find((x) => x.kind === "MODEL")?._max.uploadedAt ?? null;
     const r = readBy.get(c.id);
     return {
       ...c,
@@ -201,7 +206,10 @@ async function loadRowSources(ids: string[] | null, tx: Tx | typeof db): Promise
       rounds: roundsBy.get(c.id) ?? [],
       updates: updatesBy.get(c.id) ?? [],
       activeRead: r ? { ...r, body: (bodyBy.get(c.id) ?? null) as Prisma.JsonValue } : null,
-      files: lastDeck ? [{ uploadedAt: lastDeck }] : [],
+      files: [
+        ...(lastDeck ? [{ uploadedAt: lastDeck, kind: "DECK" as const }] : []),
+        ...(lastModel ? [{ uploadedAt: lastModel, kind: "MODEL" as const }] : []),
+      ],
     };
   });
 }
@@ -214,14 +222,20 @@ export async function getRow(id: string, tx: Tx | typeof db = db): Promise<Compa
 }
 
 /** Every company's row (the dashboard, the Excel export). */
-export async function loadAllRows(): Promise<CompanyRow[]> {
-  const [sources, ctx] = await Promise.all([loadRowSources(null, db), rowContext()]);
+export async function loadAllRows(ids: string[] | null = null): Promise<CompanyRow[]> {
+  const [sources, ctx] = await Promise.all([loadRowSources(ids, db), rowContext()]);
   return sources.map((c) => toRow(c, ctx));
 }
 
+/**
+ * Everything the page starts with. A Research login (SPEC §3.2) gets only its own companies, no themes and no banker
+ * links: what it can't see is never sent to its browser.
+ */
 export async function loadDashboard(me: Me): Promise<DashboardData> {
+  const [visible, access] = await Promise.all([visibleCompanyIds(me), accessFor(me)]);
+  const ids = visible ? [...visible] : null;
   const [companies, sectors, team, peLog, thesis, bankerLinks] = await Promise.all([
-    loadAllRows(),
+    loadAllRows(ids),
     db.sector.findMany({ orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }),
     db.teamMember.findMany({ orderBy: { name: "asc" } }),
     db.auditLog.findFirst({
@@ -229,19 +243,20 @@ export async function loadDashboard(me: Me): Promise<DashboardData> {
       orderBy: { at: "desc" },
       include: { actor: { select: { name: true } } },
     }),
-    currentThesis(),
-    loadBankerLinks(),
+    access.thesis ? currentThesis() : Promise.resolve(null),
+    access.bankers ? loadBankerLinks() : Promise.resolve(emptyBankerLinks()),
   ]);
   return {
     companies,
     sectors: sectors.map((s) => ({ id: s.id, name: s.name })),
-    themes: themeOptions(thesis),
+    themes: thesis ? themeOptions(thesis) : [],
     team: team.map(toTeamOption),
     peMeta: peLog ? { by: peLog.actor.name, at: peLog.at.toISOString() } : null,
     me,
     aiEnabled: aiConfigured,
     maxUploadMb: env.MAX_UPLOAD_MB,
     bankerLinks,
+    access,
   };
 }
 

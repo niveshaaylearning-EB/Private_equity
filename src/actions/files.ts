@@ -1,9 +1,11 @@
 "use server";
 
 import { z } from "zod";
-import { attachJobToCompany, cancelJob, createJob } from "@/lib/ai/jobs";
+import { attachJobToCompany, cancelJob, createJob, queueModelSummary } from "@/lib/ai/jobs";
+import { newestModelFile } from "@/lib/ai/model";
 import { isDeckFile } from "@/lib/ai/deck";
 import { requireRole } from "@/lib/auth/session";
+import { requireCompany } from "@/lib/server/access";
 import { db } from "@/lib/db";
 import { FILE_KIND_LABELS, FILE_KINDS } from "@/lib/domain/constants";
 import type { CompanyRow, FileItem, JobItem } from "@/lib/domain/types";
@@ -21,8 +23,9 @@ const id = z.string().min(1).max(40);
 /** A company's files only, newest first: for lists that show nothing else (the Numbers page's Files tab). */
 export async function listCompanyFiles(companyId: string) {
   return run<FileItem[]>(async () => {
-    await requireRole();
-    return loadCompanyFiles(id.parse(companyId));
+    const cid = id.parse(companyId);
+    await requireCompany(cid);
+    return loadCompanyFiles(cid);
   });
 }
 
@@ -86,6 +89,8 @@ export async function attachStagedToCompany(fileId: string, companyId: string, j
     if (jobId) {
       await assertJobAccess(id.parse(jobId), me.id);
       await attachJobToCompany(id.parse(jobId), cid, me.id);
+      // That summary was written before the company was known: with a model on file, rewrite it with the model (SPEC §9.7).
+      if (await newestModelFile(cid)) await queueModelSummary(cid, me.id);
     }
     return getRow(cid);
   });
