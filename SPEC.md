@@ -125,7 +125,7 @@ Stages enum, in order:
 3. **Stages bar** (Pipeline tab only).
    - Six segments in stage order, each showing its name and count.
    - Colour intensity rises with stage (grey → light green → deep green).
-   - Clicking a segment shows that stage alone, one at a time (2026-12-22, the team): clicking another stage moves to it, and clicking the picked one clears it. Several stages together stay possible from the Stage filter in the toolbar.
+   - Clicking a segment shows that stage alone, one at a time (2026-12-22, the team): clicking another stage moves to it, and clicking the picked one clears it. Several stages together stay possible from the Stage filter in the toolbar. A row changed under any filter stays in the list (marked "No longer matches the filter") even when the change moves it out, until the filter or tab changes (2026-12-22, the team): assigning PE moves a Not Assigned deal to Call Pending, and the row must stay so Research can be assigned next.
 4. **PE team bar** (Pipeline tab only), directly under the Stages bar and always visible.
    - Left label: "PE team", with a **Manage** link.
    - One card per PE member in `peRank` order, each showing the name and a count of **pipeline** companies where that person is in Assigned PE. A company with two PE people counts for both.
@@ -506,7 +506,7 @@ The full set (surface-2, hover, faint, soft fills, band tints, shadows, radii) l
 - Reads are never logged. `thesis/` (the confidential thesis seed and the read files) is git-ignored and never reaches the repository or the Docker image.
 - **Use a paid OpenRouter key with credits, never free (`:free`) models.** Free models and some providers may log or train on prompts, which is incompatible with NDA decks. Every request sets `provider.data_collection = "deny"`, so OpenRouter only routes to providers that don't store or train on data. Also turn off "prompt logging / training" in the OpenRouter account's privacy settings.
 - AuditLog entries for every field change, status change, file upload/remove and summary generate/edit.
-- Optimistic UI updates, with rollback and a toast on failure.
+- Optimistic UI updates, with rollback and a toast on failure. The toast says why it failed (2026-12-22), never only "try again": PE Desk was updated since the page opened (reload, then make the change again; a Reload bar shows on every screen), the device is offline, PE Desk didn't answer (restarting or busy), it couldn't reach its database, or something else went wrong on the server (logged). Uploads also name a file that is too big, and any other error code.
 
 ## 14. WhatsApp deck intake
 

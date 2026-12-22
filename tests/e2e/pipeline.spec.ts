@@ -65,6 +65,60 @@ test("assigning PE moves Not Assigned to Call Pending, and new names can be adde
   await expect(r.locator(".stage-sel")).toHaveValue("CALL_PENDING");
 });
 
+test("under the Not Assigned filter, assigning PE keeps the row until the filter changes, so Research can be assigned", async ({ page }) => {
+  const name = uniq("Keeprow");
+  await page.goto("/");
+  await addByName(page, name);
+  await page.goto("/?stage=NOT_ASSIGNED");
+  const r = row(page, name);
+  await r.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await r.locator("td.c-pe").click();
+  const pop = page.locator(".pop");
+  const input = pop.getByRole("textbox", { name: "Assigned PE" });
+  await input.fill("keyurr");
+  await input.press("Enter");
+  await pop.getByRole("button", { name: "Done" }).click();
+  // Moved to Call Pending, still here, marked.
+  await expect(r.locator(".stage-sel")).toHaveValue("CALL_PENDING");
+  await expect(r.locator(".kept-note")).toHaveText("No longer matches the filter");
+  // Research can still be assigned on the same row.
+  await r.locator("td.c-re").click();
+  const rin = page.locator(".pop").getByRole("textbox", { name: "Assigned Research" });
+  const person = uniq("Keepres").replace(/\s/g, "");
+  await rin.fill(person.toLowerCase());
+  await page.locator(".pop").getByRole("option", { name: /Add .* as a new team member/ }).click();
+  await page.locator(".pop").getByRole("button", { name: "Done" }).click();
+  await expect(r.locator("td.c-re")).toContainText(person.charAt(0).toUpperCase() + person.slice(1).toLowerCase());
+  // A new filter drops it.
+  await page.locator(".strip-stages .seg", { hasText: "Internal Discussion" }).first().click();
+  await page.locator(".strip-stages .seg", { hasText: "Not Assigned" }).first().click();
+  await expect(row(page, name)).toHaveCount(0);
+});
+
+test("a save on a page a deploy left behind says to reload, not to check the connection", async ({ page }) => {
+  const name = uniq("Deployed");
+  await page.goto("/");
+  await addByName(page, name);
+  const r = row(page, name);
+  await r.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  // The server answers every action as a new build would: it no longer knows this page's actions.
+  await page.route("**/*", (route) =>
+    route.request().method() === "POST" && route.request().headers()["next-action"]
+      ? route.fulfill({ status: 404, headers: { "x-nextjs-action-not-found": "1" }, body: "" })
+      : route.fallback(),
+  );
+  await r.locator("td.c-pe").click();
+  const pop = page.locator(".pop");
+  const input = pop.getByRole("textbox", { name: "Assigned PE" });
+  await input.fill("keyurr");
+  await input.press("Enter");
+  await pop.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByText("PE Desk was updated. Reload the page, then make that change again.")).toBeVisible();
+  await expect(page.getByText("Check your connection")).toHaveCount(0);
+  await expect(page.locator(".app-updated").getByRole("button", { name: "Reload" })).toBeVisible();
+  await expect(r.locator("td.c-pe")).not.toContainText("Keyur");
+});
+
 test("a new PE name joins the PE team bar; PE and Research suggest separate names; Via suggests PE names", async ({ page }) => {
   const name = uniq("Lists");
   const person = "Pe" + uniq("x").replace(/\W/g, "").toLowerCase();
