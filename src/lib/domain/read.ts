@@ -33,12 +33,15 @@ const SHORTHAND = /sweet[\s-]*spots?/i;
 
 // ─── The AI view (§17.7) ────────────────────────────────────────────────────
 
-export const VIEW_STAGES = ["VERY_HIGH", "HIGH", "MEDIUM", "LOW", "ON_HOLD", "UNSURE"] as const;
+/** Medium is split by the way it leans (2026-12-22). Plain MEDIUM stays for reads that never said which way. */
+export const VIEW_STAGES = ["VERY_HIGH", "HIGH", "MEDIUM_HIGH", "MEDIUM", "MEDIUM_LOW", "LOW", "ON_HOLD", "UNSURE"] as const;
 export type ViewStage = (typeof VIEW_STAGES)[number];
 export const VIEW_STAGE_LABELS: Record<ViewStage, string> = {
   VERY_HIGH: "Very high",
   HIGH: "High",
+  MEDIUM_HIGH: "Medium high",
   MEDIUM: "Medium",
+  MEDIUM_LOW: "Medium low",
   LOW: "Low",
   ON_HOLD: "On hold",
   UNSURE: "Unsure",
@@ -47,11 +50,14 @@ export const VIEW_STAGE_LABELS: Record<ViewStage, string> = {
 export const VIEW_STAGE_MEANINGS: Record<ViewStage, string> = {
   VERY_HIGH: "An exceptional business: a strong thesis match or a spike. It need not be timely.",
   HIGH: "A strong match, a spike or a clear clock.",
-  MEDIUM: "Some match and nothing urgent. This is also where a deal sits when nothing raises it.",
+  MEDIUM_HIGH: "A real strength and a real weakness, both on record, and the strength weighs more.",
+  MEDIUM: "An earlier read that did not say which way it leans.",
+  MEDIUM_LOW: "A real strength and a real weakness, both on record, and the weakness weighs more.",
   LOW: "Little was found to raise it. Never used because the reader did not understand the business, and never because a measure was missing.",
   ON_HOLD: "A fact blocks it until someone checks.",
   UNSURE: "The reader could not judge the business. A person should look.",
 };
+export const isMedium = (s: ViewStage) => s === "MEDIUM_HIGH" || s === "MEDIUM" || s === "MEDIUM_LOW";
 export const isViewStage = (s: string | null | undefined): s is ViewStage => !!s && (VIEW_STAGES as readonly string[]).includes(s);
 
 export const REASON_KINDS = ["CLOCK", "THESIS", "SPIKE", "TRIGGER", "BLOCKER"] as const;
@@ -86,11 +92,11 @@ export const BUSINESS_TYPE_LABELS: Record<BusinessType, string> = {
 };
 
 /**
- * Steps for comparing the AI view with the team's priority (SPEC §17.7): Very high 1, High 2, Medium 3, Low 4.
+ * Steps for comparing the AI view with the team's priority (SPEC §17.7): Very high 1, High 2, any Medium 3, Low 4.
  * On hold and Unsure have no step.
  */
 export function viewStep(stage: ViewStage): number | null {
-  return stage === "VERY_HIGH" ? 1 : stage === "HIGH" ? 2 : stage === "MEDIUM" ? 3 : stage === "LOW" ? 4 : null;
+  return stage === "VERY_HIGH" ? 1 : stage === "HIGH" ? 2 : isMedium(stage) ? 3 : stage === "LOW" ? 4 : null;
 }
 
 /** Whether the AI view is hidden because the team has not set a priority yet (SPEC §17.9). */
@@ -417,6 +423,36 @@ export const visualZ = z.discriminatedUnion("kind", [
     to: str(20),
     rows: z.array(z.strictObject({ label: str(30), a: num, b: num, highlight })).min(2).max(10),
   }),
+  // The money flow (2026-12-22): one year's revenue through each cost block to EBITDA and on to PAT, drawn as the
+  // Sankey on Numbers → Money flow. Figures in ₹ Cr; a line that is a remainder says so with derived.
+  z.strictObject({
+    ...visualBase,
+    kind: z.literal("MONEYFLOW"),
+    unit: z.literal("₹ Cr"),
+    period: str(20),
+    revenue: z.number().positive(),
+    split: z.strictObject({ label: str(40), parts: z.array(z.strictObject({ name: str(30), value: z.number().positive() })).min(2).max(8) }).optional(),
+    costs: z
+      .array(
+        z.strictObject({
+          name: str(30),
+          value: num,
+          after: str(30).optional(),
+          derived: z.boolean().optional(),
+          parts: z.array(z.strictObject({ name: str(30), value: num, derived: z.boolean().optional() })).min(2).max(6).optional(),
+        }),
+      )
+      .min(1)
+      .max(6),
+    ebitda: num,
+    below: z
+      .strictObject({
+        income: z.array(z.strictObject({ name: str(30), value: z.number().positive(), derived: z.boolean().optional() })).max(3).optional(),
+        costs: z.array(z.strictObject({ name: str(30), value: z.number().positive(), derived: z.boolean().optional() })).min(1).max(5),
+        pat: num,
+      })
+      .optional(),
+  }),
   // A value walked down step by step: a price to what is left of it, a plan to its gaps. START and TOTAL stand on the base.
   z.strictObject({
     ...visualBase,
@@ -426,6 +462,31 @@ export const visualZ = z.discriminatedUnion("kind", [
   }),
 ]);
 export type ReadVisual = z.infer<typeof visualZ>;
+
+/** How far a read's money flow may miss and still add up: ₹0.1 Cr, or 1% of revenue where that is more (rounded figures). */
+export const moneyFlowTolerance = (revenue: number) => Math.max(0.1, Math.abs(revenue) * 0.01);
+/**
+ * A read's money flow must add up (2026-12-22): revenue less the cost blocks is EBITDA, each block's parts make the
+ * block, the revenue split makes revenue, and EBITDA with other income less the costs below it is PAT. Returns each miss
+ * as [path suffix, message].
+ */
+export function moneyFlowTies(v: Extract<ReadVisual, { kind: "MONEYFLOW" }>): [string, string][] {
+  const out: [string, string][] = [];
+  const tol = moneyFlowTolerance(v.revenue);
+  const sum = (xs: readonly { value: number }[]) => xs.reduce((a, x) => a + x.value, 0);
+  const f = (x: number) => (Math.round(x * 100) / 100).toString();
+  const miss = v.revenue - sum(v.costs) - v.ebitda;
+  if (Math.abs(miss) > tol) out.push([".ebitda", `revenue ${f(v.revenue)} less the costs ${f(sum(v.costs))} is ${f(v.revenue - sum(v.costs))}, not EBITDA ${f(v.ebitda)}.`]);
+  v.costs.forEach((c, k) => {
+    if (c.parts && Math.abs(sum(c.parts) - c.value) > tol) out.push([`.costs.${k}.parts`, `the parts add up to ${f(sum(c.parts))}, not ${f(c.value)}.`]);
+  });
+  if (v.split && Math.abs(sum(v.split.parts) - v.revenue) > tol) out.push([".split.parts", `the split adds up to ${f(sum(v.split.parts))}, not revenue ${f(v.revenue)}.`]);
+  if (v.below) {
+    const pat = v.ebitda + sum(v.below.income ?? []) - sum(v.below.costs);
+    if (Math.abs(pat - v.below.pat) > tol) out.push([".below.pat", `EBITDA with other income less the costs below it is ${f(pat)}, not PAT ${f(v.below.pat)}.`]);
+  }
+  return out;
+}
 
 /**
  * A read, schema 4 (2026-12-16): schema 3 plus "The business", nine parts in a fixed order, every one present. The
@@ -882,6 +943,7 @@ export function checkReadV4(read: ReadV4, ctx: ReadContext): Reason[] {
     if (v.label && !read.business.some((b) => b.part === v.part && b.items.some((x) => x.label === v.label)))
       add("VISUAL_LABEL", `visuals.${i}.label`, `visuals.${i}: no item in ${v.part} has the sub-head "${v.label}".`);
     if (v.kind === "WATERFALL" && v.steps[0]?.kind !== "START") add("VISUAL_VALUES", `visuals.${i}.steps.0.kind`, `visuals.${i}: a waterfall starts with a START step.`);
+    if (v.kind === "MONEYFLOW") moneyFlowTies(v).forEach(([at, msg]) => add("VISUAL_VALUES", `visuals.${i}${at}`, `visuals.${i}${at}: ${msg}`));
     if (v.kind === "LINE")
       v.series.forEach((s, j) => {
         if (s.values.length !== v.categories.length) add("VISUAL_VALUES", `visuals.${i}.series.${j}.values`, `visuals.${i}.series.${j}.values: ${s.values.length} values for ${v.categories.length} categories.`);

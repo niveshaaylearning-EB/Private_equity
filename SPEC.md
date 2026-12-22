@@ -156,7 +156,7 @@ Stages enum, in order:
 | Sector & sub-sector | Two lines. Click to edit: the sector comes from the master list, with "Add a new sector…" as an option (admin only); the sub-sector is free text. |
 | Stage | A thin 6-segment progress rail above an inline dropdown. Any stage can be chosen (skipping is allowed). The Rejected and Invested tabs show "Stage at exit" read-only, or "Added directly" for direct-invested companies. |
 | Priority | Inline dropdown: Set / P1…P5. P1 is solid gold, P2 gold outline, P3 neutral outline, P4–P5 muted, and unset uses a dashed outline. |
-| AI view | Pipeline and Rejected tabs only (§17.10): the AI's stage in words (Very high, High, Medium, Low, On hold, Unsure) with its one-line reason beneath, an "Out of date" mark when it applies, "–" when there is no read (and "Set priority to see" only if §17.9's switch hides views without a priority; off since 2026-12-02). Clicking opens the company file on the Read tab. Not editable in the cell. |
+| AI view | Pipeline and Rejected tabs only (§17.10): the AI's stage in words (Very high, High, Medium high, Medium low, Low, On hold, Unsure) with its one-line reason beneath, an "Out of date" mark when it applies, "–" when there is no read (and "Set priority to see" only if §17.9's switch hides views without a priority; off since 2026-12-02). Clicking opens the company file on the Read tab. Not editable in the cell. |
 | Assigned PE | People chips. Click to edit with the chip picker. |
 | Assigned Research | Same as Assigned PE, with its own name list (6.3). |
 | Comment | The latest comment (2-line clamp) with author and date, plus "· N comments". Click opens the drawer on Comments. In the Rejected tab this column shows the rejection reason, the date and who rejected it instead. |
@@ -1375,7 +1375,7 @@ readAt: date         thesisLabel: "1.2"        author: who wrote it        deckF
 oneLine: what the company does, in the reader's own words
 type: "CONSUMER" | "INDUSTRIAL" | "DEEPTECH" | "PLATFORM" | "SERVICES" | "OTHER"       the kind of business (§17.6)
 view: {
-  stage:   "VERY_HIGH" | "HIGH" | "MEDIUM" | "LOW" | "ON_HOLD" | "UNSURE"
+  stage:   "VERY_HIGH" | "HIGH" | "MEDIUM_HIGH" | "MEDIUM" | "MEDIUM_LOW" | "LOW" | "ON_HOLD" | "UNSURE"
   reason:  the one line shown beside the stage
   why:     what drives the stage and what holds it back
   reasons: [{ kind ("CLOCK" | "THESIS" | "SPIKE" | "TRIGGER" | "BLOCKER"), text, sources: [source ids], deck: boolean }]
@@ -1415,6 +1415,7 @@ sources: [{ id, kind, publisher, title, url, date }]
 - **Schema 4** (2026-12-16, `readV4Z`): schema 3 plus a required `business`, and fewer of two lists: `questions` 2 to 4, `alsoWorth` up to 4. `business` has exactly nine parts, all present, in the order WHAT_IT_DOES, PEOPLE, MARKET, POSITION, MOAT, QUALITY, INDUSTRY_CALLS, DEAL_EXIT, DECK_VS_PUBLIC. Each is {part, items (up to 8 points), optional table (schema 3's limits), `read` 300, `gap` 200}. A part with no items needs a `gap`; every part needs a `read` or a `gap`; POSITION and QUALITY need a table or a `gap`. Every DECK_VS_PUBLIC item has a `mark` (OK, MISMATCH, or MISSING: left out of the deck); no other part may use one. All of schema 3's checks apply. Banned words also cover every business item, `read` and `gap`, and a thesis code (PR01, T06, H01) is refused in `oneLine`, `verdict`, `questions[].so`, `alsoWorth` and the business text. It is shown as §17.10's Cockpit page.
 - **Visuals in schema 4** (2026-12-16, optional `visuals`, at most 16 since 2026-12-21, 4 before; a read without them is unchanged): each is {`part` (one of the nine), `kind`, `title` 120 (the takeaway), `source` 200} plus, by kind: **FLOW** `rows` (1 or 2 rows of 2 to 6 boxes {label 30, sub up to 3 lines of 30, highlight}) and an optional `note` 160; **BARS** and **STACKED_BARS** `unit`, `categories` (1 to 10) and `series` (1 to 3 {name 30, values, highlight}), one value per category and no negative in a stack; **SCATTER** `x` and `y` {label, optional unit} and `points` (3 to 15 {label 25, x, y, highlight}). Banned words and thesis codes are refused in the title. A visual shows last in its part, after the table, as a card: the title, the chart, the source in small grey. The highlighted company is blue and everything else grey; a negative bar is red and below the baseline; stacked bars carry their totals; scatter labels never cover each other where there is room. A scatter's x axis is logarithmic, and says "(log scale)", when its largest figure is over 20 times its smallest. A STACKED_BARS with one category is a single horizontal bar of shares, each part labelled with its figure and share; where the labels' lines would cross (a phone) they become a list keyed by colour. Every mark has a tooltip by pointer, tap and keyboard. On a phone a flow turns into a column and a crowded bar chart scrolls sideways inside its card. Hand-drawn SVG (`src/components/read/Visuals.tsx`, geometry in `src/lib/domain/readVisuals.ts`). **Added 2026-12-21:** **TREEMAP** `unit` 20 and `groups` (1 to 3 {name 40, optional total 20, tiles 2 to 10 {label 30, value above 0, optional note 60, highlight}}): each group is a box cut into near-square tiles by share (squarified layout), side by side, stacked on a narrow card; a tile shows its label, its share in % (figures already in % that add to about 100 are shown as given) and its note when there is room; a tile too small for words shows only its share and is named in a line under the box. **WATERFALL** `unit` 20 and `steps` (3 to 8 {label 30, value, kind START, STEP or TOTAL, highlight}), first step START: START and TOTAL stand on the base, each STEP floats from the running total (a loss in red), dashed lines join them, and the final TOTAL is the accent. Any visual may name a `label` (40): it then shows under that sub-head of its part, which must exist (VISUAL_LABEL).
 - **More chart forms** (2026-12-21, later): **DONUT** `unit`, optional `center` 20, `slices` 2 to 8 {label 30, value above 0, highlight}: a small ring with a list of parts and shares beside it. **LINE** `unit`, `categories` 2 to 16, `series` 1 to 4 {name 30, values one per category, highlight}: lines named at their ends, dots with tooltips. **DUMBBELL** `unit`, `from` and `to` 20, `rows` 2 to 10 {label 30, a, b, highlight}: each row's move from a grey dot to a dark or accent dot. In a business part, flows take the full width and the other charts sit two to a row on a wide card; a square diagram is 190px high.
+- **Money flow** (2026-12-22): **MONEYFLOW** `unit` "₹ Cr", `period` 20, `revenue` above 0, optional `split` {label 40, parts 2 to 8 {name 30, value above 0}}, `costs` 1 to 6 {name 30, value, optional after 30 (what is left, else "After <name>", EBITDA after the last), optional derived, optional parts 2 to 6 {name 30, value, derived}}, `ebitda`, optional `below` {income up to 3, costs 1 to 5 (each name 30, value above 0, derived), pat}. It must add up within ₹0.1 Cr or 1% of revenue: revenue less the blocks is EBITDA, parts make their block, the split makes revenue, EBITDA plus income less the costs below is PAT (else VISUAL_VALUES). Drawn with the Numbers money flow Sankey (components/numbers/FlowSankey.tsx, shared with Numbers → Money flow), shorter, full width, with chips to open the split, a block's parts or the costs below EBITDA, EBITDA and PAT with their share of revenue, and a note naming worked-out lines.
 - **Sub-heads in schema 4** (2026-12-21): a business item may carry a `label` (40). When any item in a part has one (DECK_VS_PUBLIC excepted), the part shows its items grouped under small accent sub-heads in the order they come (an unlabelled item joins the sub-head before it), each followed by the visuals with that label; visuals with no label follow the table. A part holds at most 14 items, and more than 8 only when every item has a label (PART_ITEMS).
 
 ### 17.6 Research rules
@@ -1453,7 +1454,8 @@ These bind whoever writes a read. The checks marked **(code)** are also enforced
 - **Stages**, as shown:
   - **Very high:** an exceptional business, shown by a strong thesis match or a spike. It does not need to be timely (2026-12-14: how good comes first; timing is shown separately).
   - **High:** a strong match, a spike or a clear clock.
-  - **Medium:** some match and nothing urgent. This is also where a deal sits when nothing raises it.
+  - **Medium high** and **Medium low** (2026-12-22, replacing Medium): a real strength and a real weakness, both on record. Medium high when the strength weighs more, Medium low when the weakness does.
+  - **Medium:** kept only for earlier reads that did not say which way they lean. The filter offers it only while such a read is in the list; the connector's `aiView: MEDIUM` finds all three.
   - **Low:** little was found to raise it. Never used because the reader did not understand the business, and never because a measure was missing.
   - **On hold:** a fact blocks it until someone checks.
   - **Unsure:** the reader could not judge the business. A person should look.
@@ -1462,8 +1464,8 @@ These bind whoever writes a read. The checks marked **(code)** are also enforced
   - HIGH needs at least one CLOCK, THESIS, SPIKE or TRIGGER reason.
   - ON_HOLD needs at least one BLOCKER reason. Every BLOCKER cites a source or has `deck: true`.
   - A BLOCKER reason is allowed only with ON_HOLD.
-  - MEDIUM, LOW and UNSURE need no reason; `view.why` says what was found.
-- **Steps for comparing with the team** (pure function `viewStep`): VERY_HIGH 1, HIGH 2, MEDIUM 3, LOW 4. ON_HOLD and UNSURE have no step.
+  - Every Medium, LOW and UNSURE need no reason; `view.why` says what was found.
+- **Steps for comparing with the team** (pure function `viewStep`): VERY_HIGH 1, HIGH 2, every Medium 3, LOW 4. ON_HOLD and UNSURE have no step.
 - **Confidence** says how much of the read rests on sources outside the company: HIGH, MEDIUM or LOW, with a reason. It is shown in the Read tab, not in the table.
 - **Out of date** (pure function `readStale`, unit-tested). A read is out of date when a deck or a model ("New model since the read", 2026-12-13) was uploaded after it was loaded, when the thesis version has changed since, or when `readAt` is more than 90 days ago. It is still shown, with the reason. Nothing is re-read automatically.
 - **The model in a read** (2026-12-13): a read of a company with a model reads the model as well as the deck (the brief, `thesis/READ_BRIEF.md`, says so; the connector's `get_file` already reads Excel sheets). The model's figures follow the same rule as the deck's: no number from a read appears in the app.
@@ -1597,7 +1599,7 @@ model AnalystRead {
 ```prisma
 // AnalystRead.overall becomes nullable: Decimal? @db.Decimal(3, 1). Schema 2 reads have none.
 // AnalystRead gains two columns, null on schema 1 reads:
-  /// VERY_HIGH, HIGH, MEDIUM, LOW, ON_HOLD or UNSURE (SPEC §17.7)
+  /// VERY_HIGH, HIGH, MEDIUM_HIGH, MEDIUM, MEDIUM_LOW, LOW, ON_HOLD or UNSURE (SPEC §17.7)
   stage  String?
   /// The one line shown beside the stage
   reason String?
