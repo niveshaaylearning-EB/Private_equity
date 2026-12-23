@@ -670,6 +670,16 @@ model FundingDeal {
   brief      Json?
   /// When the articles were tried (once a round, new rounds only)
   briefAt    DateTime?
+  /// Card reads tried so far (SPEC §15.16.3): briefAt is set after a success or the third failure
+  briefTries   Int?
+  /// When the last card read was tried (one try a day)
+  briefTriedAt DateTime?
+  /// Why the round is held out of every figure until a person clears it (SPEC §15.16.3); null when it counts
+  held       String?
+  /// When a person said a held round looks right: it is never held again
+  checkedAt  DateTime?
+  /// The company's own web domain, from its articles and checked against the page title (for its logo)
+  domain     String?
   hidden     Boolean  @default(false)
   /// True once someone on the team has changed it; later reads then only add sources
   edited     Boolean  @default(false)
@@ -1723,4 +1733,30 @@ model BankerCheck {
   @@index([companyId])
   @@index([bankerId])
   @@index([fileId])
+}
+
+/// Timing lines (PERF_LOG, SPEC §15.27): one row per page, action or route while PERF_LOG is on, kept 14 days, so a
+/// deploy no longer loses them. Names, counts and durations only: never a value, a filter or a row.
+model PerfLog {
+  id        String   @id @default(cuid())
+  at        DateTime @default(now())
+  /// The page, action or route ("page /", "updateFundingDeal", "GET /api/files/[id]")
+  name      String
+  totalMs   Int
+  dbMs      Int
+  queries   Int
+  /// The longest run of queries one after another
+  chain     Int
+  /// The slowest query's model and operation ("fundingDeal.findMany"), and its time
+  slowest   String?
+  slowestMs Int?
+  /// Queries repeated more than twice ("company.findUnique×12, …")
+  repeats   String?
+  /// The response size in KB, when measured
+  kb        Float?
+  /// The unit threw
+  failed    Boolean  @default(false)
+
+  @@index([at])
+  @@index([name, at])
 }
